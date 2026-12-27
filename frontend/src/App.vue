@@ -1584,11 +1584,20 @@ function changePage(i: number) {
     </section>
 
     <template v-if="page === 5">
-      <section class="panel">
-        <h2>物体不动，移动摄像头拍摄</h2>
-        <p class="muted">
-          把物体放稳，整台双目摄像头一起移动，两个镜头之间的位置不能改变。相邻画面尽量保留至少三分之二的相同内容；停稳后再拍摄。无需填写旋转轴或角度。
-        </p>
+      <section class="panel scan-task-panel">
+        <h2>新建 / 恢复扫描任务</h2>
+        <div class="scan-restore-row">
+          <label class="scan-restore-field">
+            <span>恢复上次任务</span>
+            <el-select :model-value="scan?.id" placeholder="点击选择已保存的任务" :disabled="busy" @change="restoreScan">
+              <el-option v-for="s in scans.filter((s) => s.mode === 'moving_camera')" :key="s.id"
+                :label="s.name + ' · ' + (s.candidates?.length ?? s.views.length) + ' 张图片 · ' + s.id.slice(0, 6)" :value="s.id" />
+            </el-select>
+          </label>
+          <p class="muted">照片和任务会保留。选择已有任务后，可继续采集或统一处理，无需重新创建。</p>
+        </div>
+        <details class="scan-new-task" :open="!scan">
+          <summary>创建新任务</summary>
         <div class="input-grid">
           <label>任务名称<el-input v-model="scanName" /></label>
           <label
@@ -1608,101 +1617,21 @@ function changePage(i: number) {
               help="设为略大于物体距离，减少远处背景。每张还需在图上选取物体。"
           /></label>
         </div>
-        <div class="toolbar">
-          <el-button type="primary" @click="createScan">创建扫描任务</el-button>
-          <el-select placeholder="恢复移动相机任务" @change="restoreScan"
-            ><el-option
-              v-for="s in scans.filter((s) => s.mode === 'moving_camera')"
-              :key="s.id"
-              :label="s.name"
-              :value="s.id"
-          /></el-select>
-        </div>
-        <p class="muted">
-          先用带图案、不反光的物体试拍 3～5
-          张。白墙、透明或反光物体缺少可靠深度，可能无法对齐。旧版旋转任务的文件仍保留在数据管理中。
-        </p>
+          <el-button type="primary" :disabled="busy" @click="createScan">创建扫描任务</el-button>
+          <p class="muted">物体和背景不动，移动整台双目摄像头。相邻图片保留足够重叠，停稳后拍摄。</p>
+        </details>
       </section>
       <template v-if="scan">
-        <section class="panel">
-          <h2>{{ scan.name }}</h2>
-          <el-steps :active="scan.batch?.state === 'complete' ? 3 : scan.candidates?.length ? 2 : 1" finish-status="success">
-            <el-step title="创建任务" /><el-step title="采集候选图片" /><el-step title="统一筛选与配准" /><el-step title="查看融合结果" />
-          </el-steps>
-          <div class="toolbar">
-            <el-button :disabled="busy || scan.batch?.state === 'running'" @click="resumeScan">开启 / 继续预览</el-button>
-            <el-button type="primary" :disabled="busy || scan.batch?.state === 'running' || !scanPreviewActive || !previewFresh" @click="freezeScan">拍摄并保存候选</el-button>
-            <el-button v-if="scanFrozen" :disabled="busy || scan.batch?.state === 'running' || !scanRegion" @click="captureView">保存物体选框</el-button>
-            <el-button type="success" :disabled="busy || scan.batch?.state === 'running' || !scan.candidates?.length" @click="fuse">统一处理并融合</el-button>
-            <el-button :disabled="busy || scan.batch?.state === 'running' || !scan.fused" @click="task(async () => {
-              const result = await api('/scans/' + scan.id + '/mesh', 'POST');
-              scanModel = result.download;
-              await refresh();
-            })">尝试生成表面模型</el-button>
+        <section class="panel scan-workspace">
+          <div class="scan-workspace-heading">
+            <h2>{{ scan.name }}</h2>
+            <span class="scan-photo-count">已保存 {{ scan.candidates?.length || 0 }} 张</span>
           </div>
-          <el-alert :closable="false" type="info" title="先拍完，再统一处理"
-            description="采集不检查定位是否成功。保持物体和背景不动，每次停稳后保存一张。默认保存整幅画面；只重建物体时，可在列表中查看图片并修改选框。" show-icon />
-          <p>已采集 {{ scan.candidates?.length || 0 }} 张候选图片。先拍摄 8～15 张相互重叠的视角，再点击“统一处理并融合”。原图会保留，未采用的图片会显示原因。</p>
-          <section v-if="scan.batch" class="scan-diagnostic" aria-live="polite">
-            <el-alert :closable="false" :type="scan.batch.state === 'failed' ? 'error' : scan.fused ? 'success' : 'info'"
-              :title="scan.batch.message" />
-            <el-progress v-if="scan.batch.state === 'running'" :percentage="Math.min(100, Math.round(100 * (scan.batch.done || 0) / Math.max(scan.batch.total || 1, 1)))" />
-            <p class="muted">采用的视角必须属于同一组可靠连接，并通过位姿、重叠和误差检查。互不相连的视角组不会强行拼接。</p>
-          </section>
-          <el-table :data="scan.candidates || []" empty-text="还没有候选图片，开启预览后拍摄即可。">
-            <el-table-column label="候选" width="130"><template #default="scope">
-              <span>图片 {{ scope.$index + 1 }}</span><br />
-              <img class="scan-candidate-thumb" :src="candidateThumb(scope.row)" alt="候选缩略图" />
-            </template></el-table-column>
-            <el-table-column label="状态" width="100"><template #default="scope">
-              <el-tag :type="scope.row.status === 'accepted' ? 'success' : scope.row.status === 'rejected' ? 'warning' : 'info'">{{ candidateStatusLabels[scope.row.status] || scope.row.status }}</el-tag>
-            </template></el-table-column>
-            <el-table-column label="独立深度定位点" width="140"><template #default="scope">{{ scope.row.quality?.reliable_features ?? '待计算' }}</template></el-table-column>
-            <el-table-column prop="reason" label="处理说明 / 未采用原因" min-width="280" />
-            <el-table-column label="操作" width="240"><template #default="scope">
-              <el-button size="small" :disabled="busy || scan.batch?.state === 'running'" @click="editScanCandidate(scope.row.id)">查看 / 选框</el-button>
-              <el-button v-if="scope.row.status === 'accepted' && scope.row.view_id" size="small" :disabled="busy || scan.batch?.state === 'running'" @click="task(async () => {
-                scanCloud = await api('/scans/' + scan.id + '/cloud?view_id=' + scope.row.view_id);
-                scanModel = '';
-              })">点云</el-button>
-              <el-button size="small" :disabled="busy || scan.batch?.state === 'running'" @click="removeScanCandidate(scope.row.id)">移除</el-button>
-            </template></el-table-column>
-          </el-table>
-          <div class="toolbar" v-if="scan.fused">
-            <el-button @click="task(async () => { scanCloud = await api('/scans/' + scan.id + '/cloud'); scanModel = ''; })">查看融合点云</el-button>
-            <a class="download" :href="'/api/files/scans/' + scan.id + '/fused.ply'">导出融合点云</a>
-            <a class="download" v-if="files.some(f => f.path === 'scans/' + scan.id + '/mesh.ply')" :href="'/api/files/scans/' + scan.id + '/mesh.ply'">导出网格 PLY</a>
-          </div>
-        </section>
-        <div class="scan-view">
-          <CloudViewer
-            :cloud="scanCloud"
-            :size="2"
-            mode="rgb"
-            :model-url="scanModel"
-          />
-          <section class="panel">
-            <h2>
-              {{
-                scanFrozen
-                  ? "编辑已保存图片的物体范围"
-                  : freezeLock
-                    ? "画面已暂停：继续预览后再拍下一张"
-                    : "采集预览：停稳后拍摄并保存候选"
-              }}
-            </h2>
-            <p class="muted">
-              {{
-                scanFrozen
-                  ? scanRegion
-                    ? "蓝框将用于统一处理时裁剪物体。再次点击可重新选择。"
-                    : "先点击物体区域的左上角，再点击右下角；尽量避开桌面和背景。"
-                  : freezeLock
-                    ? "点击“开启 / 继续预览”，即可继续采集候选图片。"
-                    : "物体不动，移动整台摄像头；停稳后点击“拍摄并保存候选”，无需等待定位成功。"
-              }}
-            </p>
-            <div class="scan-image-select">
+          <div class="scan-capture-grid">
+            <section class="scan-live-panel">
+              <h3>{{ scanFrozen ? '查看图片 / 修改物体选框' : '实时取景' }}</h3>
+              <div class="scan-preview-stage">
+            <div class="scan-image-select" :style="{ '--scan-aspect': ((scanFrozen || scanPreview || frame)?.width || 640) / ((scanFrozen || scanPreview || frame)?.height || 480) }">
               <img
                 v-if="scanFrozen?.images.left || scanPreview?.images.left || frame?.images.left"
                 :src="scanFrozen?.images.left || scanPreview?.images.left || frame?.images.left"
@@ -1730,9 +1659,78 @@ function changePage(i: number) {
                 >+</span
               >
             </div>
+                <div v-if="!scanFrozen?.images.left && !scanPreview?.images.left && !frame?.images.left" class="scan-preview-empty">点击下方“开启 / 继续预览”查看摄像头画面。</div>
+              </div>
+              <div class="toolbar scan-preview-actions">
+            <el-button :disabled="busy || scan.batch?.state === 'running'" @click="resumeScan">开启 / 继续预览</el-button>
+            <el-button type="primary" :disabled="busy || scan.batch?.state === 'running' || !scanPreviewActive || !previewFresh" @click="freezeScan">拍摄并保存候选</el-button>
+            <el-button v-if="scanFrozen" :disabled="busy || scan.batch?.state === 'running' || !scanRegion" @click="captureView">保存物体选框</el-button>
+
+              </div>
+              <p class="muted scan-preview-help">{{ scanFrozen ? '点击物体区域的两个对角，再保存选框。原图已经保留。' : scanPreviewActive ? '停稳后点击拍摄，画面会继续预览；已拍照片统一放在下方。' : '点击开启预览，再停稳拍摄。无需等待定位成功。' }}</p>
+            </section>
+            <section class="scan-result-panel">
+              <h3>{{ scan.fused ? '融合结果' : '视角预览（尚未融合）' }}</h3>
+              <div class="scan-result-stage">
+                <template v-if="scanCloud || scanModel">
+          <CloudViewer
+            :cloud="scanCloud"
+            :size="2"
+            mode="rgb"
+            :model-url="scanModel"
+          />
+                </template>
+                <div v-else class="scan-result-empty">先采集图片，再点击下方“统一处理并融合”。<br />生成的点云会显示在这里。</div>
+              </div>
+          <div class="toolbar" v-if="scan.fused">
+            <el-button @click="task(async () => { scanCloud = await api('/scans/' + scan.id + '/cloud'); scanModel = ''; })">查看融合点云</el-button>
+            <a class="download" :href="'/api/files/scans/' + scan.id + '/fused.ply'">导出融合点云</a>
+            <a class="download" v-if="files.some(f => f.path === 'scans/' + scan.id + '/mesh.ply')" :href="'/api/files/scans/' + scan.id + '/mesh.ply'">导出网格 PLY</a>
+          </div>
+            </section>
+          </div>
+        </section>
+        <section class="panel scan-photo-panel">
+          <div class="scan-photo-heading">
+            <h2>已拍照片 · {{ scan.candidates?.length || 0 }} 张</h2>
+            <div class="toolbar scan-process-actions">
+            <el-button type="success" :disabled="busy || scan.batch?.state === 'running' || !scan.candidates?.length" @click="fuse">统一处理并融合</el-button>
+            <el-button :disabled="busy || scan.batch?.state === 'running' || !scan.fused" @click="task(async () => {
+              const result = await api('/scans/' + scan.id + '/mesh', 'POST');
+              scanModel = result.download;
+              await refresh();
+            })">尝试生成表面模型</el-button>
+
+            </div>
+          </div>
+          <p class="muted">先拍摄 8～15 张相互重叠的视角，再统一处理。默认使用整幅画面；只重建物体时，可点“查看 / 选框”。未采用的照片会显示原因，原图保留。</p>
+          <section v-if="scan.batch" class="scan-diagnostic" aria-live="polite">
+            <el-alert :closable="false" :type="scan.batch.state === 'failed' ? 'error' : scan.fused ? 'success' : 'info'"
+              :title="scan.batch.message" />
+            <el-progress v-if="scan.batch.state === 'running'" :percentage="Math.min(100, Math.round(100 * (scan.batch.done || 0) / Math.max(scan.batch.total || 1, 1)))" />
+            <p class="muted">采用的视角必须属于同一组可靠连接，并通过位姿、重叠和误差检查。互不相连的视角组不会强行拼接。</p>
           </section>
-        </div></template
-      >
+          <el-table :data="scan.candidates || []" :max-height="460" empty-text="还没有候选图片，开启预览后拍摄即可。">
+            <el-table-column label="候选" width="130"><template #default="scope">
+              <span>图片 {{ scope.$index + 1 }}</span><br />
+              <img class="scan-candidate-thumb" :src="candidateThumb(scope.row)" alt="候选缩略图" />
+            </template></el-table-column>
+            <el-table-column label="状态" width="100"><template #default="scope">
+              <el-tag :type="scope.row.status === 'accepted' ? 'success' : scope.row.status === 'rejected' ? 'warning' : 'info'">{{ candidateStatusLabels[scope.row.status] || scope.row.status }}</el-tag>
+            </template></el-table-column>
+            <el-table-column label="独立深度定位点" width="140"><template #default="scope">{{ scope.row.quality?.reliable_features ?? '待计算' }}</template></el-table-column>
+            <el-table-column prop="reason" label="处理说明 / 未采用原因" min-width="280" />
+            <el-table-column label="操作" width="240"><template #default="scope">
+              <el-button size="small" :disabled="busy || scan.batch?.state === 'running'" @click="editScanCandidate(scope.row.id)">查看 / 选框</el-button>
+              <el-button v-if="scope.row.status === 'accepted' && scope.row.view_id" size="small" :disabled="busy || scan.batch?.state === 'running'" @click="task(async () => {
+                scanCloud = await api('/scans/' + scan.id + '/cloud?view_id=' + scope.row.view_id);
+                scanModel = '';
+              })">点云</el-button>
+              <el-button size="small" :disabled="busy || scan.batch?.state === 'running'" @click="removeScanCandidate(scope.row.id)">移除</el-button>
+            </template></el-table-column>
+          </el-table>
+        </section>
+      </template>
     </template>
 
     <template v-if="page === 6"

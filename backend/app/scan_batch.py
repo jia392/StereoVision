@@ -14,7 +14,7 @@ from contextlib import contextmanager
 import cv2
 import numpy as np
 
-from . import calibration, cloud, reconstruction
+from . import calibration, cloud, reconstruction, scan_surface
 from .stereo import MatchSettings, process
 from .storage import path, read_image, save_image, uid, write_json
 
@@ -92,6 +92,7 @@ def failure_reason(error):
         "scan_geometry_low": "定位点过于集中，无法稳定确定相机位置。",
         "scan_scene_low": "可用于点云配准的可靠深度点不足 100 个。",
         "scan_icp_failed": "点云重叠、对齐误差或位姿修正量未通过检查。",
+        "scan_surface_failed": "局部对齐通过，但大范围深度一致性或覆盖不足，未加入融合。",
         "scan_reference_conflict": "多个视角给出的位置互相矛盾，未强行融合。",
     }.get(code, "尚未找到可靠的配准关系，请增加相邻视角的重叠。")
 
@@ -448,6 +449,11 @@ class BatchReconstructor:
                         np.eye(4),
                         depth_range=(task["near"], task["far"]),
                     )
+                    report.update(
+                        scan_surface.validate_pair(
+                            frame(source), frame(target), transform
+                        )
+                    )
                     weight = report["fitness"] / max(report["rmse"], 0.001)
                     adjacency[source][target] = (transform, weight, report)
                     adjacency[target][source] = (
@@ -529,7 +535,14 @@ class BatchReconstructor:
                     reference_matches=len(proposals),
                     reference_id=records[proposals[0][3]]["candidate"]["id"],
                 )
-        views, fusion_inputs = [], []
+        if len(poses) >= 2:
+            self.progress(task, "正在联合优化相机位置并复查整帧深度。", 0, 1)
+            poses, optimized = scan_surface.optimize_poses(
+                poses, adjacency, frame, root
+            )
+            task["batch"]["poses_optimized"] = optimized
+        views, fusion_inputs = [], {}
+
         for i, record in enumerate(records):
             self.checkpoint()
             candidate = record["candidate"]
@@ -541,7 +554,7 @@ class BatchReconstructor:
                 )
                 destination.with_suffix(".tmp").replace(destination)
                 points = cloud.o3d().io.read_point_cloud(str(destination))
-                fusion_inputs.append((points, poses[i]))
+                fusion_inputs[i] = points
                 candidate.update(
                     status="accepted",
                     reason="已采用：自动选择的基准视角。"
@@ -590,7 +603,36 @@ class BatchReconstructor:
         if len(fusion_inputs) >= 2:
             self.checkpoint()
             self.progress(task, "正在融合通过检查的视角。", 0, 1)
-            merged = reconstruction.fuse_views(fusion_inputs)
+            try:
+                merged, surface_stats = scan_surface.fuse_supported(
+                    fusion_inputs, poses, frame
+                )
+            except reconstruction.RegistrationFailure as error:
+                if error.detail["code"] != "scan_surface_failed":
+                    raise
+                # Insufficient observations are a completed quality decision, not a server error.
+                for i in poses:
+                    records[i]["candidate"].update(
+                        status="rejected",
+                        reason="定位可用，但物体范围内跨视角确认的表面不足，未生成融合模型。",
+                    )
+                    records[i]["candidate"].pop("view_id", None)
+                task.update(views=[], reports=[], fused=False)
+                task["batch"].update(
+                    state="complete",
+                    accepted=0,
+                    rejected=len(task["candidates"]),
+                    done=len(task["candidates"]),
+                    total=len(task["candidates"]),
+                    message="处理完成：物体表面的跨视角支持不足，未强行生成融合模型。",
+                )
+                return task
+            for i, values in surface_stats.items():
+                records[i]["candidate"]["quality"].update(values)
+                records[i]["candidate"]["reason"] = (
+                    f"已采用：跨视角确认 {values['confirmed_points']}/{values['input_points']} 个表面点，已参与加权融合。"
+                )
+            task["batch"]["confirmed_surface_points"] = len(merged.points)
             self.checkpoint()
             cloud.o3d().io.write_point_cloud(str(run_folder / "fused.ply"), merged)
             shutil.copyfile(
