@@ -421,6 +421,7 @@ class BatchReconstructor:
                 calibration=task["calibration"],
                 settings=record["settings"],
                 _scene_features=record["features"],
+                object_region=record["candidate"]["region"],
             )
             return result
 
@@ -541,6 +542,10 @@ class BatchReconstructor:
                 poses, adjacency, frame, root
             )
             task["batch"]["poses_optimized"] = optimized
+            self.progress(task, "正在细化物体配准并检查独立表面误差。", 0, 1)
+            poses, refinement = scan_surface.refine_poses(poses, adjacency, frame, root)
+            task["batch"]["surface_refinement"] = refinement
+            task["batch"]["fusion_voxel_m"] = 0.002
         views, fusion_inputs = [], {}
 
         for i, record in enumerate(records):

@@ -10,6 +10,8 @@ const props = defineProps<{
   size: number;
   mode: string;
   modelUrl?: string;
+  focusSubject?: boolean;
+  showAllButton?: boolean;
 }>();
 const host = ref<HTMLDivElement>();
 // Keep WebGL resources outside Vue reactivity and dispose them when replacing the display.
@@ -109,7 +111,7 @@ function reset(showAll = false) {
   camera.fov = 55;
   if (
     !showAll &&
-    props.cloud?.source_camera &&
+    props.cloud?.source_camera && !props.focusSubject &&
     points instanceof THREE.Points
   ) {
     // Center angular coverage from the capture origin instead of moving into an uncertain surface.
@@ -170,7 +172,9 @@ function reset(showAll = false) {
   geometry.computeBoundingBox();
   geometry.computeBoundingSphere();
   const bounds = geometry.boundingBox!.clone();
-  if (!showAll && points instanceof THREE.Points) {
+  if (!showAll && props.focusSubject && points instanceof THREE.Points) {
+    bounds.copy(subjectBounds(geometry));
+  } else if (!showAll && points instanceof THREE.Points) {
     // Robust framing changes only the camera, never the rendered/exported points.
     const position = geometry.getAttribute("position");
     const axes = [[], [], []] as number[][];
@@ -215,6 +219,53 @@ function reset(showAll = false) {
   );
   camera.updateProjectionMatrix();
   controls.update();
+}
+/** Frame the largest spatial group for scans while keeping every point visible and exportable. */
+function subjectBounds(geometry: THREE.BufferGeometry) {
+  const position = geometry.getAttribute("position");
+  const axes = [[], [], []] as number[][];
+  for (let i = 0; i < position.count; i++) {
+    axes[0].push(position.getX(i));
+    axes[1].push(position.getY(i));
+    axes[2].push(position.getZ(i));
+  }
+  axes.forEach((values) => values.sort((a, b) => a - b));
+  // Use a scale-aware grid to separate nearby object surfaces from distant background groups.
+  const span = Math.max(...axes.map((values) =>
+    values[Math.floor((values.length - 1) * 0.95)] -
+    values[Math.floor((values.length - 1) * 0.05)],
+  ));
+  const cellSize = Math.max(0.005, span / 24);
+  const cells = new Map<string, { xyz: number[]; indices: number[] }>();
+  for (let i = 0; i < position.count; i++) {
+    const xyz = [position.getX(i), position.getY(i), position.getZ(i)]
+      .map((value) => Math.floor(value / cellSize));
+    const key = xyz.join(",");
+    if (!cells.has(key)) cells.set(key, { xyz, indices: [] });
+    cells.get(key)!.indices.push(i);
+  }
+  const remaining = new Set(cells.keys());
+  let largest: number[] = [];
+  while (remaining.size) {
+    const seed = remaining.values().next().value!;
+    remaining.delete(seed);
+    const pending = [seed], group: number[] = [];
+    while (pending.length) {
+      const cell = cells.get(pending.pop()!)!;
+      group.push(...cell.indices);
+      for (let dx = -1; dx <= 1; dx++)
+        for (let dy = -1; dy <= 1; dy++)
+          for (let dz = -1; dz <= 1; dz++) {
+            const key = [cell.xyz[0] + dx, cell.xyz[1] + dy, cell.xyz[2] + dz].join(",");
+            if (remaining.delete(key)) pending.push(key);
+          }
+    }
+    if (group.length > largest.length) largest = group;
+  }
+  const bounds = new THREE.Box3();
+  const point = new THREE.Vector3();
+  for (const index of largest) bounds.expandByPoint(point.fromBufferAttribute(position, index));
+  return bounds.isEmpty() ? geometry.boundingBox!.clone() : bounds;
 }
 /** Replace the displayed cloud and dispose of the previous graphics resources. */
 function draw(fit = true) {
@@ -272,7 +323,7 @@ function draw(fit = true) {
   );
   scene.add(points);
   if (fit) {
-    if (c.source_camera) sourceView();
+    if (c.source_camera && !props.focusSubject) sourceView();
     else reset();
   }
 }
@@ -405,8 +456,8 @@ onBeforeUnmount(() => {
     <div class="reset-view viewer-actions">
       <el-button v-if="cloud?.source_camera && !modelUrl" @click="sourceView"
         >相机原视角</el-button
-      ><el-button @click="reset()">居中查看</el-button
-      ><el-button @click="reset(true)">查看全部点</el-button>
+      ><el-button @click="reset()">{{ focusSubject ? '聚焦主体' : '居中查看' }}</el-button
+      ><el-button v-if="showAllButton !== false" @click="reset(true)">查看全部点</el-button>
     </div>
     <div v-if="issue" class="viewer-error">{{ issue }}</div>
   </div>

@@ -12,7 +12,7 @@ def observed(frame):
     return xyz, frame["measurement_mask"] & np.isfinite(xyz).all(axis=2)
 
 
-def compare(points, transform, target):
+def compare(points, transform, target, object_region=None):
     """Project source geometry into an independent target depth image, accounting for occlusion."""
     xyz, mask = observed(target)
     projected = points @ transform[:3, :3].T + transform[:3, 3]
@@ -23,6 +23,16 @@ def compare(points, transform, target):
     y = np.rint(projected[:, 1] * k[1, 1] / safe + k[1, 2]).astype(int)
     h, w = mask.shape
     inside = (z > 0) & (x >= 0) & (x < w) & (y >= 0) & (y < h)
+    if object_region is not None:
+        # Surface fusion needs object membership as well as independent depth agreement.
+        # Pose validation deliberately keeps using the full stationary scene.
+        x0, y0, x1, y1 = object_region
+        inside &= (
+            (x >= int(x0 * w))
+            & (x < int(np.ceil(x1 * w)))
+            & (y >= int(y0 * h))
+            & (y < int(np.ceil(y1 * h)))
+        )
     indices = np.flatnonzero(inside)
     indices = indices[mask[y[indices], x[indices]]]
     measured = xyz[y[indices], x[indices], 2]
@@ -137,7 +147,131 @@ def optimize_poses(poses, adjacency, frames, root):
     return proposed, True
 
 
-def fuse_supported(inputs, poses, frames, voxel=0.004):
+def object_samples(frame):
+    """Split independently measured object pixels into fitting and held-out validation sets."""
+    xyz, mask = observed(frame)
+    h, w = mask.shape
+    x0, y0, x1, y1 = frame.get("object_region", [0, 0, 1, 1])
+    rectangle = np.zeros_like(mask)
+    rectangle[
+        int(y0 * h) : int(np.ceil(y1 * h)), int(x0 * w) : int(np.ceil(x1 * w))
+    ] = True
+    rows, cols = np.nonzero(mask & rectangle)
+    # Validation pixels never participate in ICP fitting or voxel centroid estimation.
+    fitting = (rows + cols) % 2 == 0
+    return xyz[rows[fitting], cols[fitting]], xyz[rows[~fitting], cols[~fitting]]
+
+
+def refine_poses(poses, adjacency, frames, root):
+    """Refine accepted scan poses at smaller scales, retaining only independently validated gains."""
+    lib = cloud.o3d()
+    registration = lib.pipelines.registration
+
+    def point_cloud(points):
+        """Wrap raw metric samples for local registration without changing stored depth."""
+        result = lib.geometry.PointCloud()
+        result.points = lib.utility.Vector3dVector(points)
+        return result
+
+    def residual(source, target, pose):
+        """Measure symmetric held-out surface error and overlap at a fixed distance threshold."""
+        forward = registration.evaluate_registration(source, target, 0.012, pose)
+        reverse = registration.evaluate_registration(
+            target, source, 0.012, np.linalg.inv(pose)
+        )
+        return (forward.inlier_rmse + reverse.inlier_rmse) / 2, min(
+            forward.fitness, reverse.fitness
+        )
+
+    refined = {node: pose.copy() for node, pose in poses.items()}
+    details = []
+    for node in sorted(poses):
+        if node == root:
+            continue
+        neighbors = sorted(
+            (other for other in adjacency[node] if other in refined),
+            key=lambda other: -adjacency[node][other][1],
+        )[:1]
+        if not neighbors:
+            continue
+        fit, held = object_samples(frames(node))
+        target_fit, target_held = [], []
+        for other in neighbors:
+            a, b = object_samples(frames(other))
+            pose = refined[other]
+            target_fit.append(a @ pose[:3, :3].T + pose[:3, 3])
+            target_held.append(b @ pose[:3, :3].T + pose[:3, 3])
+        target_fit, target_held = (
+            np.concatenate(target_fit),
+            np.concatenate(target_held),
+        )
+        if min(len(fit), len(held), len(target_fit), len(target_held)) < 100:
+            continue
+        source, target = point_cloud(fit), point_cloud(target_fit)
+        check_source, check_target = point_cloud(held), point_cloud(target_held)
+        initial = refined[node]
+        before, overlap = residual(check_source, check_target, initial)
+        proposed = initial.copy()
+        # Coarse-to-fine matching reduces quantization bias without widening any acceptance limit.
+        for voxel, distance in ((0.006, 0.020), (0.003, 0.012), (0.0015, 0.008)):
+            result = registration.registration_icp(
+                source.voxel_down_sample(voxel),
+                target.voxel_down_sample(voxel),
+                distance,
+                proposed,
+                registration.TransformationEstimationPointToPoint(),
+                registration.ICPConvergenceCriteria(max_iteration=25),
+            )
+            proposed = np.asarray(result.transformation)
+        after, new_overlap = residual(check_source, check_target, proposed)
+        change = proposed @ np.linalg.inv(initial)
+        angle = np.arccos(np.clip((np.trace(change[:3, :3]) - 1) / 2, -1, 1))
+        # More points alone cannot justify a pose update: unseen samples must fit better.
+        if (
+            not np.isfinite(proposed).all()
+            or np.linalg.norm(change[:3, 3]) > 0.01
+            or angle > np.deg2rad(2)
+            or overlap < 0.3
+            or new_overlap < max(0.3, overlap - 0.005)
+            or before - after < max(0.00005, before * 0.02)
+        ):
+            continue
+        try:
+            for other in adjacency[node]:
+                if other not in refined:
+                    continue
+                baseline = validate_pair(
+                    frames(node), frames(other), np.linalg.inv(refined[other]) @ initial
+                )
+                updated = validate_pair(
+                    frames(node),
+                    frames(other),
+                    np.linalg.inv(refined[other]) @ proposed,
+                )
+                if any(
+                    updated[name + "_depth_ratio"]
+                    < baseline[name + "_depth_ratio"] - 0.01
+                    or updated[name + "_depth_tests"]
+                    < baseline[name + "_depth_tests"] * 0.8
+                    for name in ("forward", "reverse")
+                ):
+                    raise ValueError("Full-scene validation worsened")
+        except (ValueError, RuntimeError):
+            continue
+        refined[node] = proposed.copy()
+        details.append(
+            dict(
+                node=node,
+                before_rmse_m=before,
+                after_rmse_m=after,
+                before_overlap=overlap,
+                after_overlap=new_overlap,
+            )
+        )
+    return refined, details
+
+
+def fuse_supported(inputs, poses, frames, voxel=0.002):
     """Fuse corroborated surfaces with depth-weighted voxel averages, preserving local clouds."""
     all_points, all_colors, all_weights = [], [], []
     statistics = {}
@@ -147,8 +281,12 @@ def fuse_supported(inputs, poses, frames, voxel=0.004):
         for other in poses:
             if other == node:
                 continue
+            target = frames(other)
             _, matched, _ = compare(
-                points, np.linalg.inv(poses[other]) @ poses[node], frames(other)
+                points,
+                np.linalg.inv(poses[other]) @ poses[node],
+                target,
+                object_region=target.get("object_region", [0, 0, 1, 1]),
             )
             support[matched] += 1
         valid = support > 0
