@@ -1,0 +1,413 @@
+<script setup lang="ts">
+import { onMounted, onBeforeUnmount, ref, watch } from "vue";
+import * as THREE from "three";
+import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import { PLYLoader } from "three/examples/jsm/loaders/PLYLoader.js";
+import type { Cloud } from "../api";
+// Inputs contain backend geometry; camera controls change only its presentation.
+const props = defineProps<{
+  cloud: Cloud | null;
+  size: number;
+  mode: string;
+  modelUrl?: string;
+}>();
+const host = ref<HTMLDivElement>();
+// Keep WebGL resources outside Vue reactivity and dispose them when replacing the display.
+let renderer: THREE.WebGLRenderer,
+  scene: THREE.Scene,
+  camera: THREE.PerspectiveCamera,
+  controls: OrbitControls,
+  points: THREE.Points | THREE.Mesh | undefined,
+  observer: ResizeObserver,
+  raf = 0,
+  loadVersion = 0;
+const issue = ref("");
+const modelInfo = ref("");
+const sourceViewActive = ref(false);
+const centeredAtSource = ref(false);
+/** Flush pending orbit motion before restoring a precise viewing camera. */
+function clearDamping() {
+  const enabled = controls.enableDamping;
+  controls.enableDamping = false;
+  controls.update();
+  controls.enableDamping = enabled;
+}
+/** Adjust preview sprites for canvas scale and subsampled point density. */
+function pointSize() {
+  const input = props.cloud?.source_camera;
+  if (!input || !host.value || !props.cloud?.displayed) return props.size;
+  const scale = Math.min(
+    host.value.clientWidth / input.width,
+    host.value.clientHeight / input.height,
+  );
+  // Account for real point density on screen; larger sprites do not create or export new geometry.
+  const footprint = Math.min(
+    6,
+    Math.max(2, (scale * props.cloud.count) / props.cloud.displayed),
+  );
+  return (props.size * footprint) / 2;
+}
+/** Refresh point material size without changing cloud geometry. */
+function updatePointSize() {
+  if (points instanceof THREE.Points)
+    (points.material as THREE.PointsMaterial).size = pointSize();
+}
+/** Reproduce calibrated camera intrinsics inside the available viewport. */
+function applySourceProjection() {
+  const input = props.cloud?.source_camera;
+  if (!input || !host.value) return;
+  const width = host.value.clientWidth,
+    height = host.value.clientHeight;
+  if (!width || !height) return;
+  // Letterbox the original pinhole camera inside the canvas, including its principal-point offset.
+  const scale = Math.min(width / input.width, height / input.height);
+  const fx = input.fx * scale,
+    fy = input.fy * scale;
+  const cx = width / 2 + (input.cx - input.width / 2) * scale;
+  const cy = height / 2 + (input.cy - input.height / 2) * scale;
+  camera.fov = THREE.MathUtils.radToDeg(2 * Math.atan(height / (2 * fy)));
+  const near = camera.near;
+  camera.projectionMatrix.makePerspective(
+    (-cx * near) / fx,
+    ((width - cx) * near) / fx,
+    (cy * near) / fy,
+    (-(height - cy) * near) / fy,
+    near,
+    camera.far,
+  );
+  camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
+}
+/** Restore the capture origin and original calibrated camera projection. */
+function sourceView() {
+  if (!props.cloud?.source_camera || !points || !camera) return;
+  const depths = props.cloud.points
+    .map((point) => point[2])
+    .filter((z) => z > 0)
+    .sort((a, b) => a - b);
+  clearDamping();
+  centeredAtSource.value = false;
+  camera.position.set(0, 0, 0);
+  camera.up.set(0, -1, 0);
+  controls.target.set(
+    0,
+    0,
+    Math.max(depths[Math.floor(depths.length / 2)] || 1, 0.05),
+  );
+  camera.near = 0.00001;
+  camera.far = Math.max(10, (depths[depths.length - 1] || 1) * 1.2);
+  camera.lookAt(controls.target);
+  controls.update();
+  sourceViewActive.value = true;
+  applySourceProjection();
+}
+/** Center angular coverage or fit all points without modifying their coordinates. */
+function reset(showAll = false) {
+  if (!points) return;
+  sourceViewActive.value = false;
+  centeredAtSource.value = false;
+  clearDamping();
+  camera.fov = 55;
+  if (
+    !showAll &&
+    props.cloud?.source_camera &&
+    points instanceof THREE.Points
+  ) {
+    // Center angular coverage from the capture origin instead of moving into an uncertain surface.
+    const position = points.geometry.getAttribute("position");
+    const raysX: number[] = [],
+      raysY: number[] = [],
+      depths: number[] = [];
+    const stride = Math.max(1, Math.ceil(position.count / 20000));
+    for (let i = 0; i < position.count; i += stride) {
+      const z = position.getZ(i);
+      if (z > 0) {
+        raysX.push(position.getX(i) / z);
+        raysY.push(position.getY(i) / z);
+        depths.push(z);
+      }
+    }
+    if (depths.length) {
+      [raysX, raysY, depths].forEach((values) => values.sort((a, b) => a - b));
+      const median = (values: number[]) =>
+        values[Math.floor(values.length / 2)];
+      const z = median(depths);
+      camera.position.set(0, 0, 0);
+      controls.target.set(median(raysX) * z, median(raysY) * z, z);
+      camera.lookAt(controls.target);
+      camera.updateMatrixWorld(true);
+      const x: number[] = [],
+        y: number[] = [];
+      const point = new THREE.Vector3();
+      for (let i = 0; i < position.count; i += stride) {
+        point
+          .fromBufferAttribute(position, i)
+          .applyMatrix4(camera.matrixWorldInverse);
+        if (point.z < 0) {
+          x.push(Math.abs(point.x / point.z));
+          y.push(Math.abs(point.y / point.z));
+        }
+      }
+      x.sort((a, b) => a - b);
+      y.sort((a, b) => a - b);
+      const extent = Math.max(
+        y[Math.floor(y.length * 0.97)] || 0.2,
+        (x[Math.floor(x.length * 0.97)] || 0.2) / camera.aspect,
+      );
+      camera.fov = THREE.MathUtils.clamp(
+        THREE.MathUtils.radToDeg(2 * Math.atan(extent * 1.08)),
+        10,
+        110,
+      );
+      camera.near = 0.00001;
+      camera.far = Math.max(10, depths[depths.length - 1] * 1.2);
+      camera.updateProjectionMatrix();
+      controls.update();
+      centeredAtSource.value = true;
+      return;
+    }
+  }
+  const geometry = points.geometry;
+  geometry.computeBoundingBox();
+  geometry.computeBoundingSphere();
+  const bounds = geometry.boundingBox!.clone();
+  if (!showAll && points instanceof THREE.Points) {
+    // Robust framing changes only the camera, never the rendered/exported points.
+    const position = geometry.getAttribute("position");
+    const axes = [[], [], []] as number[][];
+    const step = Math.max(1, Math.ceil(position.count / 20000));
+    for (let i = 0; i < position.count; i += step) {
+      axes[0].push(position.getX(i));
+      axes[1].push(position.getY(i));
+      axes[2].push(position.getZ(i));
+    }
+    axes.forEach((values) => values.sort((a, b) => a - b));
+    if (axes[0].length) {
+      bounds.min.set(
+        ...(axes.map(
+          (values) => values[Math.floor((values.length - 1) * 0.03)],
+        ) as [number, number, number]),
+      );
+      bounds.max.set(
+        ...(axes.map(
+          (values) => values[Math.ceil((values.length - 1) * 0.97)],
+        ) as [number, number, number]),
+      );
+    }
+  }
+  const center = bounds.getCenter(new THREE.Vector3());
+  const size = bounds.getSize(new THREE.Vector3());
+  const tanVertical = Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
+  const distance =
+    Math.max(
+      size.y / (2 * tanVertical),
+      size.x / (2 * tanVertical * camera.aspect),
+      0.03,
+    ) *
+      1.2 +
+    size.z / 2;
+  controls.target.copy(center);
+  camera.position.copy(center).add(new THREE.Vector3(0, 0, -distance));
+  const radius = Math.max(geometry.boundingSphere!.radius, 0.01);
+  camera.near = Math.max(distance / 10000, 0.00001);
+  camera.far = Math.max(
+    distance + radius * 4 + center.distanceTo(geometry.boundingSphere!.center),
+    100,
+  );
+  camera.updateProjectionMatrix();
+  controls.update();
+}
+/** Replace the displayed cloud and dispose of the previous graphics resources. */
+function draw(fit = true) {
+  if (!scene) return;
+  // Invalidate pending PLY requests before replacing the current display.
+  loadVersion++;
+  issue.value = "";
+  modelInfo.value = "";
+  if (points) {
+    scene.remove(points);
+    points.geometry.dispose();
+    (points.material as THREE.Material).dispose();
+    points = undefined;
+  }
+  if (props.modelUrl) {
+    loadModel(props.modelUrl, loadVersion);
+    return;
+  }
+  const c = props.cloud;
+  if (!c?.points.length) return;
+  // Upload XYZ directly; viewing transforms are never baked into the supplied geometry.
+  const pos = new Float32Array(c.points.flat());
+  const colors = new Float32Array(c.points.length * 3);
+  let min = Infinity,
+    max = -Infinity;
+  for (const p of c.points) {
+    min = Math.min(min, p[2]);
+    max = Math.max(max, p[2]);
+  }
+  // RGB reproduces image colors; the alternate palette visualizes relative forward depth.
+  c.points.forEach((p, i) => {
+    const color =
+      props.mode === "rgb"
+        ? new THREE.Color().setRGB(
+            ...(c.colors[i] as [number, number, number]),
+            THREE.SRGBColorSpace,
+          )
+        : new THREE.Color().setHSL(
+            0.66 * (1 - (p[2] - min) / (max - min || 1)),
+            0.85,
+            0.55,
+          );
+    colors.set([color.r, color.g, color.b], i * 3);
+  });
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+  g.setAttribute("color", new THREE.BufferAttribute(colors, 3));
+  points = new THREE.Points(
+    g,
+    new THREE.PointsMaterial({
+      size: pointSize(),
+      vertexColors: true,
+      sizeAttenuation: false,
+    }),
+  );
+  scene.add(points);
+  if (fit) {
+    if (c.source_camera) sourceView();
+    else reset();
+  }
+}
+/** Load a PLY model and ignore stale responses after the selection changes. */
+async function loadModel(url: string, version: number) {
+  try {
+    const r = await fetch(url);
+    if (!r.ok) throw new Error("无法读取 PLY 文件");
+    const data = await r.arrayBuffer();
+    // A newer selection may have completed while this network request was in flight.
+    if (version !== loadVersion) return;
+    const g = new PLYLoader().parse(data);
+    const colored = !!g.getAttribute("color");
+    if (g.index) {
+      g.computeVertexNormals();
+      points = new THREE.Mesh(
+        g,
+        new THREE.MeshStandardMaterial({
+          color: colored ? 0xffffff : 0x8bb9e8,
+          vertexColors: colored,
+          side: THREE.DoubleSide,
+          roughness: 0.8,
+        }),
+      );
+      modelInfo.value = `网格 · ${g.getAttribute("position").count.toLocaleString()} 个顶点 · ${(g.index.count / 3).toLocaleString()} 个三角形`;
+    } else {
+      points = new THREE.Points(
+        g,
+        new THREE.PointsMaterial({
+          color: colored ? 0xffffff : 0x8bb9e8,
+          vertexColors: colored,
+          size: pointSize(),
+          sizeAttenuation: false,
+        }),
+      );
+      modelInfo.value = `PLY · ${g.getAttribute("position").count.toLocaleString()} 个点`;
+    }
+    scene.add(points);
+    reset();
+  } catch (e) {
+    issue.value = (e as Error).message;
+  }
+}
+// Geometry changes redraw the object; color changes retain the current viewing position.
+watch(
+  () => props.cloud,
+  () => draw(),
+);
+watch(
+  () => props.modelUrl,
+  () => draw(),
+);
+watch(
+  () => props.mode,
+  () => draw(false),
+);
+watch(() => props.size, updatePointSize);
+// Initialize once, then adapt projection and sprite size to canvas resizing.
+onMounted(() => {
+  try {
+    scene = new THREE.Scene();
+    scene.background = new THREE.Color("#111d2c");
+    scene.add(new THREE.HemisphereLight(0xffffff, 0x45556a, 3));
+    const light = new THREE.DirectionalLight(0xffffff, 2);
+    light.position.set(-1, -2, -3);
+    scene.add(light);
+    renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+    host.value!.appendChild(renderer.domElement);
+    camera = new THREE.PerspectiveCamera(55, 1, 0.001, 1000);
+    camera.up.set(0, -1, 0);
+    controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+    controls.addEventListener("start", () => {
+      centeredAtSource.value = false;
+    });
+    observer = new ResizeObserver(() => {
+      const w = host.value!.clientWidth,
+        h = host.value!.clientHeight;
+      renderer.setSize(w, h);
+      updatePointSize();
+      camera.aspect = w / h;
+      if (sourceViewActive.value) applySourceProjection();
+      else camera.updateProjectionMatrix();
+    });
+    observer.observe(host.value!);
+    // Animate orbit damping even when no new camera frame or geometry has arrived.
+    const loop = () => {
+      raf = requestAnimationFrame(loop);
+      controls.update();
+      renderer.render(scene, camera);
+    };
+    loop();
+    draw();
+  } catch (e) {
+    issue.value = String(e);
+  }
+});
+// Stop animation and release GPU buffers, materials, observers, and event handlers.
+onBeforeUnmount(() => {
+  loadVersion++;
+  cancelAnimationFrame(raf);
+  observer?.disconnect();
+  controls?.dispose();
+  if (points) {
+    points.geometry.dispose();
+    (points.material as THREE.Material).dispose();
+  }
+  renderer?.dispose();
+});
+</script>
+<template>
+  <div class="cloud-wrap">
+    <div ref="host" class="cloud-canvas"></div>
+    <div class="cloud-caption">
+      {{
+        modelUrl
+          ? modelInfo || "正在读取 PLY…"
+          : cloud
+            ? `${cloud.count.toLocaleString()} 个点 · 预览显示 ${cloud.displayed.toLocaleString()} 点`
+            : "尚未生成点云"
+      }}<br />{{
+        sourceViewActive
+          ? "按原相机内参显示；拖动可观察三维结构。"
+          : centeredAtSource
+            ? "从拍摄位置居中查看，不自动识别物体；缺失深度仍为空。"
+            : "已调整三维观察位置；几何与导出数据未改变。"
+      }}<br />左键拖动旋转 · 右键拖动平移 · 滚轮缩放 · 长度单位：米
+    </div>
+    <div class="reset-view viewer-actions">
+      <el-button v-if="cloud?.source_camera && !modelUrl" @click="sourceView"
+        >相机原视角</el-button
+      ><el-button @click="reset()">居中查看</el-button
+      ><el-button @click="reset(true)">查看全部点</el-button>
+    </div>
+    <div v-if="issue" class="viewer-error">{{ issue }}</div>
+  </div>
+</template>

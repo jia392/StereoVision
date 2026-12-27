@@ -1,0 +1,1907 @@
+<script setup lang="ts">
+import NumericInput from "./components/NumericInput.vue";
+import {
+  ref,
+  reactive,
+  computed,
+  onMounted,
+  onBeforeUnmount,
+  watch,
+} from "vue";
+import { ElMessage, ElMessageBox } from "element-plus";
+import {
+  api,
+  ApiError,
+  type ScanDiagnostic,
+  type Frame,
+  type Cloud,
+} from "./api";
+import ImagePanel from "./components/ImagePanel.vue";
+import CloudViewer from "./components/CloudViewer.vue";
+// Workflow order is shared by navigation labels and page-specific state handling.
+const pages = [
+  "设备连接",
+  "相机标定",
+  "实时深度感知",
+  "空间测量",
+  "三维点云",
+  "多视角重建",
+  "数据管理",
+];
+// Reactive state separates the latest live packet from explicitly frozen measurement and scan frames.
+const page = ref(0),
+  collapsed = ref(false),
+  busy = ref(false),
+  frame = ref<Frame | null>(null),
+  status = ref<any>({ camera: {}, settings: {} }),
+  online = ref(false);
+const pairs = ref<any[]>([]),
+  pairId = ref(""),
+  mode = ref("camera"),
+  calib = ref<any>(null),
+  samples = ref<any[]>([]),
+  detectResult = ref<any>(null),
+  rectify = ref<any>(null),
+  files = ref<any[]>([]),
+  scans = ref<any[]>([]);
+const scanDiagnostic = ref<ScanDiagnostic | null>(null);
+// Translate stable backend error codes; retain diagnostic metrics for the failed stage.
+const scanIssueText: Record<string, string> = {
+  scan_range_unavailable:
+    "物体距离太近，当前分辨率无法覆盖所需视差。请后退，或增大任务的最近距离。",
+  scan_range_low:
+    "这张定格图的视差范围不足，请重新点击“定格画面”，程序会按任务距离重新计算。",
+  scan_reference_range:
+    "上一张已保存视角的视差范围不足，不能作为配准基准。请删除旧视角并重新定格拍摄，或创建新任务。",
+  scan_reference_low:
+    "当前帧可用于定位的可靠特征不足 15 个，尚不能作为扫描基准。请检查深度、改善纹理或调整拍摄距离。",
+  scan_features_low:
+    "图像本身可辨认的特征太少，请增加照明、避免模糊，并让物体或静止背景有清晰图案。",
+  scan_matches_low:
+    "两张图中能相互确认的特征不足 15 对，请增加重叠、避免模糊或重复图案。",
+  scan_depth_low:
+    "图像能匹配，但上一张的可靠深度不足 15 对，无法确定相机移动的实际尺度。请检查视差范围和深度质量。",
+  scan_pnp_failed:
+    "二维匹配与三维深度不能形成一致的相机位姿。请查看下方内点数与投影误差，检查模糊、深度及场景变化。",
+  scan_geometry_low:
+    "可靠点集中在过小区域，不能稳定判断运动。请让更多有纹理的静止区域进入画面。",
+  scan_scene_low: "用于精细配准的可靠场景点不足 100 个，请先改善深度质量。",
+  scan_icp_failed:
+    "图像位姿已算出，但点云精细对齐未通过重叠、误差或修正量检查；本次没有加入任务。",
+  scan_target_failed: "目标提取失败，请检查选框和距离范围。",
+  scan_duplicate:
+    "这组画面已经保存。请继续预览后重新定格，不要重复保存同一张。",
+  scan_reference_missing: "上一张视角的原始帧文件缺失，请恢复文件或新建任务。",
+  scan_input_failed: "扫描数据无法读取，请查看后端错误和保存的诊断记录。",
+};
+const scanMetricLabels: Record<string, string> = {
+  current_features: "本张图像特征数",
+  previous_features: "上一张图像特征数",
+  image_features: "图像特征数",
+  reliable_features: "可靠深度特征数",
+  current_reliable_features: "本张可靠深度特征数",
+  previous_reliable_features: "上一张可靠深度特征数",
+  ratio_matches: "通过相似度检查的匹配",
+  mutual_matches: "双向确认的图像匹配",
+  depth_matches: "有上一张深度支持的匹配",
+  both_depth_matches: "两张都有深度的匹配",
+  dense_depth_matches: "原始密集视差支持的匹配",
+  stereo_extra_depth_matches: "额外立体特征验证的匹配",
+  icp_near_m: "ICP 工作距离下限（米）",
+  icp_far_m: "ICP 工作距离上限（米）",
+  pnp_inliers: "通过位姿验证的匹配",
+  reprojection_rmse_px: "投影误差（像素）",
+  maximum_disparities: "当前分辨率允许的最大范围",
+  near_m: "任务最近距离（米）",
+  fitness: "ICP 重叠比例（至少 0.30）",
+  rmse: "ICP 误差（米，至多 0.020）",
+  icp_correction_m: "ICP 平移修正（米，至多 0.050）",
+  icp_correction_deg: "ICP 旋转修正（度，至多 10）",
+  current_scene_points: "本张可靠场景点",
+  previous_scene_points: "上一张可靠场景点",
+  num_disparities: "实际视差搜索范围（像素）",
+  required_disparities: "所需搜索范围（像素）",
+  reliable_depth_ratio: "可靠深度比例",
+};
+const scanStageLabels: Record<string, string> = {
+  stereo: "视差范围",
+  reference: "基准帧质量",
+  features: "图像特征",
+  matching: "图像匹配",
+  depth: "深度支持",
+  pnp: "相机位姿",
+  geometry: "特征分布",
+  icp: "点云精细配准",
+  target: "目标提取",
+  complete: "完成",
+  capture: "采集帧检查",
+  input: "输入数据检查",
+};
+/** Format diagnostic counts and floating-point metrics for display. */
+function scanMetricValue(value: number | null) {
+  return value == null
+    ? "—"
+    : Number.isInteger(value)
+      ? String(value)
+      : value.toFixed(4);
+}
+/** Expose reference-frame quality before the user saves a scan view. */
+function showScanQuality(frame: Frame) {
+  const metrics = frame.quality?.scan_reference;
+  if (metrics)
+    scanDiagnostic.value = {
+      code:
+        Number(metrics.reliable_features) < 15
+          ? "scan_reference_low"
+          : "scan_ready",
+      stage: "reference",
+      message: "",
+      metrics,
+    };
+}
+/** Translate known service errors into actionable Chinese messages. */
+function friendlyError(message: string): string {
+  // Translate known acquisition errors while retaining unknown diagnostic messages.
+  if (message.includes("No camera frame available"))
+    return "还没有摄像头画面，请先到设备连接页连接摄像头。";
+  if (message.includes("Stop capture before probing"))
+    return "请先断开摄像头，再查找可用设备。";
+  if (message.includes("requires valid matching calibration"))
+    return "请先完成相机标定，再进行实际距离测量。";
+  if (message.includes("Calibration resolution does not match"))
+    return "当前画面尺寸与标定不一致，请恢复标定时的分辨率，或重新标定。";
+  if (message.includes("Frame expired"))
+    return "这张定格画面已过期，请重新定格后再操作。";
+  if (message.includes("Invalid depth at"))
+    return "所选位置没有有效距离，请选择纹理清晰的位置，或重新定格后测量。";
+  if (message.includes("Region contains no valid depth"))
+    return "所选区域没有有效距离，请更换区域。";
+  if (message.includes("Both cameras must detect"))
+    return "左右画面都需要识别出完整棋盘格，请调整位置并保持静止。";
+  if (message.includes("independent measurement support"))
+    return "这个位置只有平滑估计，缺少可靠测量支持；请选择纹理清晰的位置。";
+  if (message.includes("Scan calibration changed"))
+    return "当前标定与任务创建时不同，请恢复原标定或创建新任务。";
+  if (message.includes("exact image pair is already captured"))
+    return "这组画面已经保存，请继续预览，移动相机后重新定格。";
+  if (message.includes("Target region contains too few"))
+    return "所选物体的有效深度点太少，请检查距离范围、照明和物体纹理，再重新选择。";
+  if (message.includes("Saved scan frame is missing"))
+    return "任务原始帧文件缺失，请从备份恢复，或创建新任务。";
+  if (message.includes("Scanning requires valid"))
+    return "请先完成或载入匹配当前分辨率的相机标定，再创建扫描任务。";
+  if (message.includes("Scan far distance"))
+    return "最远距离必须大于最近距离。";
+  if (message.includes("Select a valid target rectangle"))
+    return "请在画面内选取有面积的物体区域，点击两个不同的对角。";
+  return message;
+}
+const pageGuides = [
+  "插好外接双目摄像头，关闭其他相机软件，然后点击连接。",
+  "填写棋盘格尺寸，拍摄不同姿态，再计算标定结果。",
+  "查看实时画面与距离分布。黑色区域表示没有可用深度。",
+  "先定格画面，再点击测距；两点测量始终使用同一张画面。",
+  "从深度生成三维点云，旋转查看，按需精简并导出。",
+  "物体保持不动，移动整台双目摄像头，逐次拍摄并合并视角。",
+  "预览、下载和管理保存在本机的图像、标定与三维文件。",
+];
+const camera = reactive({
+  input_mode: "sbs",
+  swap: false,
+  left: 1,
+  right: 1,
+  width: 1280,
+  height: 480,
+  fps: 15,
+});
+watch(page, (value) => {
+  document.documentElement.classList.toggle(
+    "workbench-locked",
+    value === 2 || value === 4,
+  );
+  window.scrollTo({ top: 0 });
+});
+const settings = reactive({
+  sgbm_p1: null as number | null,
+  sgbm_p2: null as number | null,
+  wls_preserve_verified: true,
+  wls_enabled: true,
+  wls_lambda: 100,
+  wls_sigma: 0.6,
+  wls_confidence: 128,
+  lr_max_diff: 1,
+  algorithm: "SGBM",
+  min_disparity: 0,
+  num_disparities: 96,
+  block_size: 5,
+  uniqueness: 10,
+  speckle_window: 50,
+  speckle_range: 32,
+  min_depth: 0.1,
+  max_depth: 5,
+});
+/** Select detail-oriented matching settings without changing depth limits. */
+function resetMatchSettings() {
+  // Restore matching defaults without changing the calibrated depth display range.
+  Object.assign(settings, {
+    algorithm: "SGBM",
+    min_disparity: 0,
+    num_disparities: 96,
+    block_size: 5,
+    sgbm_p1: null,
+    sgbm_p2: null,
+    uniqueness: 10,
+    speckle_window: 50,
+    speckle_range: 32,
+    wls_preserve_verified: true,
+    wls_enabled: true,
+    wls_lambda: 100,
+    wls_sigma: 0.6,
+    wls_confidence: 128,
+    lr_max_diff: 1,
+  });
+}
+/** Select moderate smoothing and a larger matching window for indoor scenes. */
+function useRoomSettings() {
+  // A scene preset changes the same matcher, preserving camera calibration and display distance limits.
+  Object.assign(settings, {
+    algorithm: "SGBM",
+    min_disparity: 0,
+    num_disparities: 96,
+    block_size: 9,
+    sgbm_p1: null,
+    sgbm_p2: null,
+    wls_enabled: true,
+    wls_lambda: 500,
+    wls_sigma: 0.8,
+    wls_preserve_verified: true,
+  });
+  ElMessage.info(
+    "已选室内场景参数。点击“应用并计算”，再重新生成点云；平滑补全仍属于估计。",
+  );
+}
+const board = reactive({ cols: 9, rows: 6, square_m: 0.0225 }),
+  cloud = ref<Cloud | null>(null),
+  cloudSize = ref(2),
+  cloudMode = ref("rgb"),
+  cloudFilter = reactive({
+    voxel: 0.005,
+    outliers: true,
+    z_min: 0.1,
+    z_max: 5,
+    plane: false,
+  });
+const scanCloud = ref<Cloud | null>(null),
+  scan = ref<any>(null),
+  scanName = ref("物体扫描"),
+  scanNear = ref(0.15),
+  scanFar = ref(2),
+  scanFrozen = ref<Frame | null>(null),
+  scanCorners = ref<number[][]>([]);
+// Convert the two selected image corners into normalized bounds accepted by the scan API.
+const scanRegion = computed(() => {
+  if (scanCorners.value.length !== 2) return null;
+  const [a, b] = scanCorners.value;
+  return [
+    Math.min(a[0], b[0]),
+    Math.min(a[1], b[1]),
+    Math.max(a[0], b[0]),
+    Math.max(a[1], b[1]),
+  ];
+});
+/** Map two image clicks to a normalized target rectangle. */
+function selectScanRegion(e: MouseEvent) {
+  if (!scanFrozen.value || busy.value) return;
+  // The image element has its native aspect ratio, so normalized clicks map directly to pixels.
+  const bounds = (e.currentTarget as HTMLImageElement).getBoundingClientRect();
+  if (scanCorners.value.length === 2) scanCorners.value = [];
+  scanCorners.value.push([
+    Math.max(0, Math.min(1, (e.clientX - bounds.left) / bounds.width)),
+    Math.max(0, Math.min(1, (e.clientY - bounds.top) / bounds.height)),
+  ]);
+}
+const measureMode = ref("point"),
+  frozen = ref<Frame | null>(null),
+  selected = ref<number[][]>([]),
+  measurement = ref<any>(null),
+  warning = ref(0.5),
+  freezeLock = ref(false);
+const measurementImage = ref<HTMLImageElement>(),
+  preview = ref(""),
+  fileSearch = ref(""),
+  batchResult = ref<any[]>([]);
+const modelPreview = ref(""),
+  scanModel = ref(""),
+  autoDetect = ref(true);
+let detectionTimer: ReturnType<typeof setInterval> | undefined;
+let ws: WebSocket | undefined,
+  reconnect: ReturnType<typeof setTimeout> | undefined,
+  alive = true;
+/** Run a UI action with shared busy state and structured error reporting. */
+async function task(fn: () => Promise<void>) {
+  if (busy.value) return;
+  busy.value = true;
+  try {
+    await fn();
+  } catch (e) {
+    if (e instanceof ApiError && e.detail) scanDiagnostic.value = e.detail;
+    ElMessage.error({
+      message:
+        e instanceof ApiError && e.detail
+          ? scanIssueText[e.detail.code] || e.detail.message
+          : friendlyError((e as Error).message),
+      duration: 8000,
+      showClose: true,
+    });
+  } finally {
+    busy.value = false;
+  }
+}
+/** Subscribe to live frame packets over the backend WebSocket. */
+function connect() {
+  // The socket carries previews and telemetry; metric arrays stay on the server.
+  ws = new WebSocket(
+    `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}/ws/stream`,
+  );
+  ws.onopen = () => (online.value = true);
+  ws.onmessage = (e) => {
+    const m = JSON.parse(e.data);
+    if (m.type === "frame" && !freezeLock.value) frame.value = m.frame;
+    if (m.type === "status") status.value = m.status;
+  };
+  ws.onclose = () => {
+    online.value = false;
+    if (alive) reconnect = setTimeout(connect, 2000);
+  };
+}
+/** Synchronize camera, calibration, saved pairs, tasks, and files with the server. */
+async function refresh() {
+  const [p, c, s, f, ss] = await Promise.all([
+    api("/pairs"),
+    api("/calibration"),
+    api("/calibration/samples"),
+    api("/files"),
+    api("/scans"),
+  ]);
+  pairs.value = p;
+  calib.value = c;
+  samples.value = s;
+  files.value = f;
+  scans.value = ss;
+  if (!pairId.value && p.length) pairId.value = p[0].id;
+}
+// Start one live subscription and one chessboard detection timer for this application instance.
+onMounted(async () => {
+  connect();
+  detectionTimer = setInterval(async () => {
+    if (
+      page.value === 1 &&
+      mode.value === "camera" &&
+      autoDetect.value &&
+      !busy.value &&
+      status.value.camera.running
+    ) {
+      try {
+        detectResult.value = await api(
+          "/calibration/detect",
+          "POST",
+          boardRequest(),
+        );
+      } catch {}
+    }
+  }, 1200);
+  await task(async () => {
+    const s = await api("/status");
+    status.value = s;
+    Object.assign(settings, s.settings);
+    await refresh();
+    if (s.frame_id) frame.value = await api("/frames/latest");
+  });
+});
+// Release timers and the socket so leaving the page does not keep background callbacks alive.
+onBeforeUnmount(() => {
+  document.documentElement.classList.remove("workbench-locked");
+  alive = false;
+  clearTimeout(reconnect);
+  clearInterval(detectionTimer);
+  ws?.close();
+});
+/** Read selected browser files from an upload input. */
+function fileList(e: Event) {
+  return Array.from((e.target as HTMLInputElement).files || []).sort((a, b) =>
+    a.name.localeCompare(b.name, undefined, { numeric: true }),
+  );
+}
+const leftUploads = ref<File[]>([]),
+  rightUploads = ref<File[]>([]);
+/** Upload the selected stereo images and refresh the offline pair list. */
+async function upload() {
+  await task(async () => {
+    if (
+      !leftUploads.value.length ||
+      leftUploads.value.length !== rightUploads.value.length
+    )
+      throw new Error("请分别选择数量相等的左右图像；按文件名自然排序配对");
+    const d = new FormData();
+    leftUploads.value.forEach((f) => d.append("left", f));
+    rightUploads.value.forEach((f) => d.append("right", f));
+    const r = await api("/pairs", "POST", d);
+    await refresh();
+    pairId.value = r[0].id;
+    ElMessage.success(`已导入 ${r.length} 对真实图像`);
+  });
+}
+/** Compute depth for the currently selected offline stereo pair. */
+async function processPair() {
+  await task(async () => {
+    if (!pairId.value) throw new Error("请先导入并选择图像对");
+    freezeLock.value = false;
+    frozen.value = null;
+    await api("/settings", "PUT", settings);
+    frame.value = await api(`/pairs/${pairId.value}/process`, "POST");
+    ElMessage.success("处理完成");
+  });
+}
+/** Send a capture control action and refresh camera state. */
+async function cameraAction(action: string) {
+  await task(async () => {
+    if (action === "start") {
+      freezeLock.value = false;
+      await api("/settings", "PUT", settings);
+      await api("/camera/start", "POST", camera);
+    } else {
+      if (action === "live" || action === "resume") freezeLock.value = false;
+      await api(`/camera/${action}`, "POST");
+    }
+  });
+}
+/** Save matching parameters and recompute an active offline pair. */
+async function applySettings() {
+  await task(async () => {
+    await api("/settings", "PUT", settings);
+    if (frame.value?.source === "offline" && pairId.value) {
+      freezeLock.value = false;
+      frame.value = await api(`/pairs/${pairId.value}/process`, "POST");
+    }
+    ElMessage.success("参数已应用");
+  });
+}
+/** Parse and upload a selected calibration JSON file. */
+async function importCalibration(e: Event) {
+  const f = (e.target as HTMLInputElement).files?.[0];
+  if (!f) return;
+  await task(async () => {
+    calib.value = await api(
+      "/calibration/import",
+      "POST",
+      JSON.parse(await f.text()),
+    );
+    await refresh();
+    ElMessage.success("已导入标定参数，请重新处理图像");
+  });
+}
+// Offline calibration needs a pair identifier; camera calibration uses the current capture.
+const boardRequest = () => ({
+  ...board,
+  ...(mode.value === "offline" ? { pair_id: pairId.value } : {}),
+});
+/** Check both current images for the configured calibration chessboard. */
+async function detect() {
+  await task(async () => {
+    detectResult.value = await api(
+      "/calibration/detect",
+      "POST",
+      boardRequest(),
+    );
+  });
+}
+/** Save one paired chessboard observation and refresh the sample list. */
+async function collect() {
+  await task(async () => {
+    await api("/calibration/samples", "POST", boardRequest());
+    await refresh();
+  });
+}
+/** Compute calibration using the collected chessboard samples. */
+async function solve() {
+  await task(async () => {
+    calib.value = await api("/calibration/solve", "POST", board);
+    await refresh();
+    ElMessage.success(
+      "标定完成。请查看下方结果，并用水平辅助线检查左右画面是否对齐。",
+    );
+  });
+}
+/** Stop live processing and retain the latest frame for measurement. */
+async function freeze() {
+  await task(async () => {
+    freezeLock.value = true;
+    await api("/camera/freeze", "POST");
+    frozen.value = await api("/frames/latest");
+    frame.value = frozen.value;
+    selected.value = [];
+    measurement.value = null;
+  });
+}
+/** Convert image clicks into point or region measurement requests. */
+async function clickMeasure(e: MouseEvent) {
+  if (!frozen.value || !measurementImage.value) return;
+  // Convert CSS display coordinates back to native image pixels before requesting XYZ.
+  const r = measurementImage.value.getBoundingClientRect();
+  const x = Math.min(
+      frozen.value.width - 1,
+      Math.floor(((e.clientX - r.left) / r.width) * frozen.value.width),
+    ),
+    y = Math.min(
+      frozen.value.height - 1,
+      Math.floor(((e.clientY - r.top) / r.height) * frozen.value.height),
+    );
+  const n = measureMode.value === "point" ? 1 : 2;
+  if (selected.value.length >= n) selected.value = [];
+  selected.value.push([x, y]);
+  if (selected.value.length < n) return;
+  await task(async () => {
+    // Point distance and rectangle statistics share one frozen source frame.
+    let body: any = { points: selected.value, warning_m: warning.value };
+    if (measureMode.value === "region") {
+      const [a, b] = selected.value;
+      body = {
+        points: [],
+        region: [
+          Math.min(a[0], b[0]),
+          Math.min(a[1], b[1]),
+          Math.max(a[0], b[0]) + 1,
+          Math.max(a[1], b[1]) + 1,
+        ],
+        warning_m: warning.value,
+      };
+    }
+    measurement.value = await api(
+      `/frames/${frozen.value!.id}/measure`,
+      "POST",
+      body,
+    );
+  });
+}
+const cloudSource = ref<Frame | null>(null);
+/** Resume camera preview before capturing a replacement point cloud. */
+async function resumeCloudPreview() {
+  await task(async () => {
+    if (!status.value.camera.running)
+      throw new Error("请先在设备连接页连接摄像头，再返回这里预览。");
+    await api("/camera/resume", "POST");
+    await api("/camera/live", "POST");
+    freezeLock.value = false;
+    status.value = await api("/status");
+  });
+}
+/** Capture or process the latest stereo pair and request its colored cloud. */
+async function makeCloud() {
+  await task(async () => {
+    if (mode.value === "camera") {
+      const state = await api("/status");
+      if (!state.camera.running)
+        throw new Error("摄像头尚未连接，请先连接设备。");
+      const previousId = state.frame_id;
+      await api("/camera/resume", "POST");
+      await api("/camera/live", "POST");
+      freezeLock.value = false;
+      // Wait for a newly processed camera frame rather than reusing the old frozen result.
+      const deadline = Date.now() + 12000;
+      let fresh = false;
+      while (Date.now() < deadline) {
+        const current = await api("/status");
+        if (current.camera.error || current.error)
+          throw new Error(friendlyError(current.camera.error || current.error));
+        if (current.frame_id && current.frame_id !== previousId) {
+          fresh = true;
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 150));
+      }
+      if (!fresh)
+        throw new Error(
+          "未等到新的深度画面，请检查设备连接和标定分辨率后重试。",
+        );
+    }
+    await api("/camera/freeze", "POST");
+    freezeLock.value = true;
+    frame.value = await api("/frames/latest");
+    if (!frame.value?.metric)
+      throw new Error("请先完成当前分辨率的相机标定，才能生成三维点云。");
+    const source = frame.value;
+    const result = await api(`/frames/${source.id}/cloud`, "POST");
+    cloud.value = result;
+    // Keep the preview image tied to the exact frame that produced the displayed cloud.
+    cloudSource.value = source;
+    status.value = await api("/status");
+    await refresh();
+  });
+}
+/** Apply the selected filters to the stored cloud and refresh its preview. */
+async function filterCloud() {
+  await task(async () => {
+    cloud.value = await api(
+      `/clouds/${cloud.value!.id}/filter`,
+      "POST",
+      cloudFilter,
+    );
+  });
+}
+/** Create a reconstruction task with the selected metric depth limits. */
+async function createScan() {
+  await task(async () => {
+    scanDiagnostic.value = null;
+    scan.value = await api("/scans", "POST", {
+      name: scanName.value,
+      near: scanNear.value,
+      far: scanFar.value,
+    });
+    scanCloud.value = null;
+    scanModel.value = "";
+    scanFrozen.value = null;
+    scanCorners.value = [];
+    await refresh();
+    ElMessage.success("任务已创建。保持物体不动，先开启预览，再定格选取物体。");
+  });
+}
+/** Restore live preview so the user can move the complete stereo rig. */
+async function resumeScan() {
+  await task(async () => {
+    if (!status.value.camera.running)
+      throw new Error("请先到设备连接页连接双目摄像头。");
+    await api("/camera/resume", "POST");
+    await api("/camera/live", "POST");
+    scanFrozen.value = null;
+    scanCorners.value = [];
+    freezeLock.value = false;
+  });
+}
+/** Pin a fresh frame and prepare its depth for scan region selection. */
+async function freezeScan() {
+  await task(async () => {
+    scanFrozen.value = null;
+    scanCorners.value = [];
+    scanDiagnostic.value = null;
+    const state = await api("/status");
+    if (!state.camera.running) throw new Error("请先连接摄像头。");
+    await api("/camera/resume", "POST");
+    await api("/camera/live", "POST");
+    const deadline = Date.now() + 12000;
+    let fresh = false;
+    // Require a new processed frame before freezing; an old capture must not be relabeled as a new view.
+    while (Date.now() < deadline) {
+      const current = await api("/status");
+      if (current.error || current.camera.error)
+        throw new Error(current.error || current.camera.error);
+      if (current.frame_id && current.frame_id !== state.frame_id) {
+        fresh = true;
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 150));
+    }
+    if (!fresh) throw new Error("未收到新的深度画面，请检查设备连接。");
+    await api("/camera/freeze", "POST");
+    freezeLock.value = true;
+    const pinned = await api("/frames/latest");
+    scanFrozen.value = await api(
+      `/scans/${scan.value.id}/prepare-frame`,
+      "POST",
+      { frame_id: pinned.id },
+    );
+    frame.value = scanFrozen.value;
+    showScanQuality(scanFrozen.value!);
+    scanCorners.value = [];
+  });
+}
+/** Save the selected object view only after registration checks succeed. */
+async function captureView() {
+  await task(async () => {
+    if (!scanFrozen.value || !scanRegion.value)
+      throw new Error("请先定格画面，再点击物体区域的两个对角。");
+    const r = await api(`/scans/${scan.value.id}/views`, "POST", {
+      frame_id: scanFrozen.value.id,
+      region: scanRegion.value,
+    });
+    // Only a successful backend response adds a view; rejected attempts remain diagnostics.
+    scan.value = r.scan;
+    const last = scan.value.views[scan.value.views.length - 1];
+    scanDiagnostic.value = {
+      code: "scan_accepted",
+      stage: "complete",
+      message: "",
+      metrics: last.registration || last.reference_quality || {},
+    };
+    scanCloud.value = r.cloud;
+    scanModel.value = "";
+    scanFrozen.value = null;
+    scanCorners.value = [];
+    await refresh();
+    ElMessage.success("视角已保存。点击继续预览，小幅移动相机后拍摄下一张。");
+  });
+}
+/** Request alignment and fusion of the accepted scan views. */
+async function fuse() {
+  await task(async () => {
+    const r = await api(`/scans/${scan.value.id}/fuse`, "POST", {
+      voxel: 0.004,
+    });
+    scan.value = r.scan;
+    scanCloud.value = r.cloud;
+    scanModel.value = "";
+    await refresh();
+  });
+}
+/** Restore a saved task and its available reconstruction result. */
+async function restoreScan(id: string) {
+  await task(async () => {
+    scan.value = scans.value.find((s) => s.id === id);
+    scanDiagnostic.value = scan.value.last_attempt || null;
+    scanFrozen.value = null;
+    scanCorners.value = [];
+    scanModel.value = "";
+    scanCloud.value = null;
+    const s = scan.value;
+    if (s.fused) scanCloud.value = await api("/scans/" + id + "/cloud");
+    else if (s.views.length)
+      scanCloud.value = await api(
+        "/scans/" + id + "/cloud?view_id=" + s.views[0].id,
+      );
+  });
+}
+// Search filters only the displayed list; it does not modify stored project files.
+const visibleFiles = computed(() =>
+  files.value.filter((f) =>
+    f.path.toLowerCase().includes(fileSearch.value.toLowerCase()),
+  ),
+);
+/** Confirm deletion and refresh the stored project file list. */
+async function deleteFile(name: string) {
+  await task(async () => {
+    await ElMessageBox.confirm(`删除 ${name}？此操作不可恢复。`, "删除文件", {
+      type: "warning",
+    });
+    await api("/files/" + name, "DELETE");
+    await refresh();
+  });
+}
+/** Load selected file metadata or a supported geometric preview. */
+async function inspectFile(name: string) {
+  await task(async () => {
+    if (name.endsWith(".json"))
+      preview.value = JSON.stringify(await api("/files/" + name), null, 2);
+    else if (/\.(png|jpg|jpeg)$/i.test(name))
+      preview.value = "/api/files/" + name;
+    else if (name.endsWith(".ply")) modelPreview.value = "/api/files/" + name;
+    else ElMessage.info("请下载后使用 NumPy 或文本编辑器打开");
+  });
+}
+/** Switch workflow pages and clear transient interaction state. */
+function changePage(i: number) {
+  page.value = i;
+  if (i === 6) task(refresh);
+}
+</script>
+
+<template>
+  <aside :class="['sidebar', { collapsed }]">
+    <div class="brand">
+      <b>◫</b
+      ><span v-if="!collapsed"
+        >BINOCULAR<span class="brand-sub">STEREO WORKBENCH</span></span
+      >
+    </div>
+    <button class="collapse" @click="collapsed = !collapsed">
+      {{ collapsed ? "展开导航 →" : "← 收起导航" }}
+    </button>
+    <nav>
+      <button
+        v-for="(p, i) in pages"
+        :key="p"
+        :title="p"
+        :class="{ active: page === i }"
+        @click="changePage(i)"
+      >
+        <span class="nav-num">{{ String(i + 1).padStart(2, "0") }}</span><span
+          v-if="!collapsed"
+          >{{ p }}</span
+        >
+      </button>
+    </nav>
+  </aside>
+  <main
+    :class="{ wide: collapsed, 'fixed-workbench': page === 2 || page === 4 }"
+    v-loading="busy"
+    element-loading-text="正在处理真实数据，请稍候…"
+  >
+    <header>
+      <div>
+        <span class="eyebrow"
+          >BINOCULAR STEREO / {{ String(page + 1).padStart(2, "0") }}</span
+        >
+        <h1>{{ pages[page] }}</h1>
+        <p class="page-intro">{{ pageGuides[page] }}</p>
+      </div>
+    </header>
+    <el-alert
+      v-if="status.error || status.camera?.error"
+      :title="friendlyError(status.error || status.camera.error)"
+      type="error"
+      :closable="false"
+      show-icon
+    />
+    <el-alert
+      v-if="!calib"
+      title="请先在“相机标定”中完成标定或导入文件，之后才能显示实际距离、进行测量和生成点云。"
+      type="warning"
+      :closable="false"
+      show-icon
+    />
+
+    <template v-if="page === 0">
+      <div class="toolbar">
+        <el-radio-group v-model="mode"
+          ><el-radio-button value="offline">离线双目图像</el-radio-button
+          ><el-radio-button value="camera"
+            >实时摄像头</el-radio-button
+          ></el-radio-group
+        ><span class="muted">连接摄像头实时查看，或导入之前拍摄的左右图像</span>
+      </div>
+      <section class="panel" v-if="mode === 'offline'">
+        <div class="panel-heading"><h2>导入图像对</h2></div>
+        <p class="muted">
+          左右列表分别按文件名自然排序，一一配对。请确认左右顺序、图像尺寸与标定分辨率。
+        </p>
+        <div class="input-grid">
+          <label
+            >左侧图像（可多选）<input
+              type="file"
+              accept="image/*"
+              multiple
+              @change="leftUploads = fileList($event)" /></label
+          ><label
+            >右侧图像（可多选）<input
+              type="file"
+              accept="image/*"
+              multiple
+              @change="rightUploads = fileList($event)"
+          /></label>
+        </div>
+        <div class="toolbar">
+          <el-button type="primary" @click="upload"
+            >导入 {{ leftUploads.length }} /
+            {{ rightUploads.length }} 张</el-button
+          ><el-select
+            v-model="pairId"
+            placeholder="选择已导入图像对"
+            class="pair-select"
+            ><el-option
+              v-for="p in pairs"
+              :key="p.id"
+              :label="p.name"
+              :value="p.id" /></el-select
+          ><el-button :disabled="!pairId" @click="processPair"
+            >处理当前图像对</el-button
+          ><el-button
+            :disabled="!pairs.length"
+            @click="
+              task(async () => {
+                batchResult = await api('/pairs/batch/process', 'POST', {
+                  ids: pairs.map((p) => p.id),
+                });
+                await refresh();
+              })
+            "
+            >依次处理并保存全部</el-button
+          >
+        </div>
+        <el-table v-if="batchResult.length" :data="batchResult"
+          ><el-table-column prop="pair_id" label="图像对" /><el-table-column
+            prop="ok"
+            label="是否成功" /><el-table-column
+            prop="error"
+            label="失败原因" /><el-table-column prop="folder" label="保存目录"
+        /></el-table>
+      </section>
+      <section class="panel camera-preset">
+        <h2>连接我们的双目摄像头</h2>
+        <p class="muted">
+          已按当前使用的外接双目摄像头设置好参数，不需要查找设备或调整输入方式。
+        </p>
+        <div class="camera-preset-specs">
+          <div>
+            <span>使用设备</span><strong>外接双目摄像头 · 编号 1</strong>
+          </div>
+          <div>
+            <span>采集画面</span><strong>左右并排 · 总尺寸 1280 × 480</strong>
+          </div>
+          <div>
+            <span>左右各自画面</span><strong>640 × 480 · 目标 15 帧/秒</strong>
+          </div>
+        </div>
+        <ol class="connection-steps">
+          <li>插好摄像头 USB，关闭 Windows“相机”和其他占用摄像头的软件。</li>
+          <li>点击下方“连接摄像头”，等待左右画面出现。</li>
+          <li>
+            初次使用先遮挡两个镜头检查左右是否对应，再进入“相机标定”；已有标定且设备未改变，可直接查看深度或生成点云。
+          </li>
+        </ol>
+        <div class="toolbar">
+          <el-button
+            type="primary"
+            :disabled="status.camera.running"
+            @click="cameraAction('start')"
+            >连接摄像头</el-button
+          ><el-button
+            :disabled="!status.camera.running"
+            @click="cameraAction(status.camera.paused ? 'resume' : 'pause')"
+            >{{ status.camera.paused ? "继续采集" : "暂停采集" }}</el-button
+          ><el-button
+            type="danger"
+            plain
+            :disabled="!status.camera.running"
+            @click="cameraAction('stop')"
+            >断开摄像头</el-button
+          >
+        </div>
+        <p class="camera-connection-state">
+          {{
+            status.camera.error
+              ? "读取出现问题，请查看上方提示。"
+              : status.camera.running
+                ? status.camera.paused
+                  ? "已连接，采集已暂停。"
+                  : status.live
+                    ? "已连接，正在采集。"
+                    : "已连接，处理画面已定格。可在深度或点云页恢复预览。"
+                : "尚未连接，请插好设备后点击“连接摄像头”。"
+          }}
+        </p>
+        <p v-if="status.camera.frame_size" class="muted">
+          设备实际输出 {{ status.camera.frame_size.join(" × ") }}，拆分后每目
+          {{ status.camera.frame_size[0] / 2 }} ×
+          {{ status.camera.frame_size[1] }}。请与原标定的 640 × 480 核对。
+        </p>
+        <p class="muted">
+          当前默认使用设备
+          1，不会自动切换到电脑内置摄像头。若拔插设备或更换电脑后编号发生变化，需要重新确认设备编号。
+        </p>
+      </section>
+      <div class="image-grid two">
+        <ImagePanel title="左图像" :src="frame?.images.left" /><ImagePanel
+          title="右图像"
+          :src="frame?.images.right"
+        />
+      </div>
+      <section class="panel">
+        <h2>标定参数</h2>
+        <div class="toolbar">
+          <label class="file-button"
+            >导入已保存的标定文件<input
+              type="file"
+              accept=".json"
+              @change="importCalibration" /></label
+          ><el-button
+            v-if="calib"
+            @click="
+              task(async () => {
+                await api('/calibration', 'DELETE');
+                calib = null;
+              })
+            "
+            >清除当前使用的标定</el-button
+          ><span v-if="calib"
+            >{{ calib.image_size.join(" × ") }} px · 单位 m ·
+            {{ calib.rectified ? "已校正图像参数" : "完整相机内外参" }}</span
+          >
+        </div>
+      </section>
+    </template>
+
+    <template v-if="page === 1">
+      <section class="panel">
+        <h2>拍摄棋盘格，完成相机标定</h2>
+        <div class="toolbar">
+          <el-radio-group v-model="mode"
+            ><el-radio-button value="offline">离线图像</el-radio-button
+            ><el-radio-button value="camera"
+              >摄像头</el-radio-button
+            ></el-radio-group
+          ><el-select
+            v-if="mode === 'offline'"
+            v-model="pairId"
+            class="pair-select"
+            ><el-option
+              v-for="p in pairs"
+              :key="p.id"
+              :label="p.name"
+              :value="p.id"
+          /></el-select>
+        </div>
+        <div class="input-grid">
+          <label
+            >横向内部角点数<NumericInput
+              help="数横向黑白方格内部的交点。例如 10 列方格对应 9 个内部角点。"
+              v-model="board.cols"
+              :min="3"
+              :max="30" /></label
+          ><label
+            >纵向内部角点数<NumericInput
+              help="数纵向内部交点。例如 7 行方格对应 6 个内部角点。"
+              v-model="board.rows"
+              :min="3"
+              :max="30" /></label
+          ><label
+            >方格边长（米）<NumericInput
+              help="填写实测边长，单位米。2.25 厘米应填 0.0225。"
+              v-model="board.square_m"
+              :min="0.0001"
+              :max="0.5"
+              :step="0.0005"
+              :precision="4"
+            /><small class="field-unit-note"
+              >{{ (board.square_m * 100).toFixed(2) }} 厘米 /
+              格；请按实际测量填写</small
+            ></label
+          >
+        </div>
+        <div class="toolbar">
+          <el-checkbox v-if="mode === 'camera'" v-model="autoDetect"
+            >自动识别棋盘格</el-checkbox
+          ><el-button @click="detect">检查能否识别棋盘格</el-button
+          ><el-button type="primary" @click="collect"
+            >拍摄一组标定图像</el-button
+          ><el-button
+            type="success"
+            :disabled="samples.length < 6"
+            @click="solve"
+            >执行标定（{{ samples.length }} 对）</el-button
+          ><label class="file-button"
+            >导入已有参数<input
+              type="file"
+              accept=".json"
+              @change="importCalibration"
+          /></label>
+        </div>
+        <p class="muted">
+          至少 6 对，建议 15–25
+          对，请按自己的棋盘格填写内部角点数量；覆盖视野不同位置、距离和倾斜方向。边长必须为实际测量值，标定
+          拟合误差不等于实际测距误差。
+        </p>
+        <el-tag
+          v-if="detectResult"
+          :type="
+            detectResult.left_found && detectResult.right_found
+              ? 'success'
+              : 'warning'
+          "
+          >左侧 {{ detectResult.left_found ? "找到" : "未找到" }} / 右侧
+          {{ detectResult.right_found ? "找到" : "未找到" }}</el-tag
+        >
+      </section>
+      <div class="image-grid two">
+        <ImagePanel
+          title="左目角点检测"
+          :src="detectResult?.left || frame?.images.left"
+        /><ImagePanel
+          title="右目角点检测"
+          :src="detectResult?.right || frame?.images.right"
+        />
+      </div>
+      <section class="panel">
+        <h2>已拍摄的标定图像 · {{ samples.length }}</h2>
+        <el-table :data="samples"
+          ><el-table-column prop="id" label="采集编号" /><el-table-column
+            label="内部角点"
+            width="140"
+            ><template #default="{ row }"
+              >{{ row.cols }} × {{ row.rows }}</template
+            ></el-table-column
+          ><el-table-column label="角点拟合误差（像素）" width="170"
+            ><template #default="{ row }">{{
+              calib?.sample_ids?.includes(row.id)
+                ? calib.per_pair_rms[calib.sample_ids.indexOf(row.id)].toFixed(
+                    4,
+                  )
+                : "尚未标定"
+            }}</template></el-table-column
+          ><el-table-column label="清晰度（左 / 右）" width="200"
+            ><template #default="{ row }">{{
+              row.sharpness.map((x: number) => x.toFixed(1)).join(" / ")
+            }}</template></el-table-column
+          ><el-table-column label="操作" width="180"
+            ><template #default="{ row }"
+              ><el-button
+                link
+                @click="
+                  preview =
+                    '/api/files/calibration_samples/' + row.id + '/left.png'
+                "
+                >预览</el-button
+              ><el-button
+                type="danger"
+                link
+                @click="
+                  task(async () => {
+                    await api('/calibration/samples/' + row.id, 'DELETE');
+                    await refresh();
+                  })
+                "
+                >删除</el-button
+              ></template
+            ></el-table-column
+          ></el-table
+        >
+      </section>
+      <section class="panel" v-if="calib">
+        <h2>标定结果与立体校正</h2>
+        <p>
+          分辨率 {{ calib.image_size.join(" × ") }} · 双目拟合误差
+          {{ calib.rms?.toFixed(4) ?? "外部导入，无误差报告" }} px
+        </p>
+        <p v-if="calib.mono_rms">
+          单摄像头拟合误差（左 / 右）：{{
+            calib.mono_rms.map((x: number) => x.toFixed(4)).join(" / ")
+          }}
+          px
+        </p>
+        <p v-if="calib.per_pair_rms">
+          每组图像的角点拟合误差：{{
+            calib.per_pair_rms.map((x: number) => x.toFixed(3)).join(" · ")
+          }}
+        </p>
+        <div class="toolbar">
+          <el-button
+            :disabled="!frame"
+            @click="
+              task(async () => {
+                rectify = await api('/frames/' + frame!.id + '/rectification');
+              })
+            "
+            >对比校正前后的画面</el-button
+          ><el-button @click="preview = JSON.stringify(calib, null, 2)"
+            >查看详细标定参数</el-button
+          >
+        </div>
+        <ImagePanel
+          v-if="rectify"
+          title="校正前 · 同名点应接近同一水平线"
+          :src="rectify.before"
+        /><ImagePanel v-if="rectify" title="校正后" :src="rectify.after" />
+      </section>
+    </template>
+
+    <section v-if="page === 2" class="workspace-page depth-workspace">
+      <div class="toolbar">
+        <el-button type="primary" @click="cameraAction('live')"
+          >开启实时处理</el-button
+        ><el-button @click="cameraAction('pause')">暂停采集</el-button
+        ><el-button @click="cameraAction('resume')">继续采集</el-button
+        ><el-button @click="processPair" :disabled="!pairId"
+          >重算离线图像</el-button
+        ><el-button
+          :disabled="!frame"
+          @click="
+            task(async () => {
+              await api('/frames/' + frame!.id + '/save', 'POST');
+              await refresh();
+              ElMessage.success('已保存左右图像、显示图和原始距离数据');
+            })
+          "
+          >保存当前结果</el-button
+        >
+      </div>
+      <div class="depth-layout">
+        <div class="depth-visuals">
+          <div class="image-grid">
+            <ImagePanel
+              title="左摄像头画面（已校正）"
+              :src="frame?.images.left"
+            /><ImagePanel
+              title="右摄像头画面（已校正）"
+              :src="frame?.images.right"
+            /><ImagePanel
+              title="视差图"
+              hint="单位 px · 灰度"
+              :src="frame?.images.disparity_view"
+            /><ImagePanel
+              title="实际深度图"
+              :hint="
+                frame?.metric ? '单位 m · 算法估计' : '未标定，禁止输出实际距离'
+              "
+              :src="frame?.metric ? frame.images.depth_view : undefined"
+            />
+          </div>
+          <div class="depth-legend">
+            <span>{{ frame?.depth_range[0] ?? settings.min_depth }} m</span>
+            <div></div>
+            <span>{{ frame?.depth_range[1] ?? settings.max_depth }} m</span
+            ><span>黑色：无效 / 超出范围</span>
+          </div>
+        </div>
+        <section class="panel parameter-panel">
+          <div class="parameter-scroll">
+            <h2>深度计算设置</h2>
+            <el-button @click="resetMatchSettings">细节优先参数</el-button
+            ><el-button @click="useRoomSettings">室内场景建议参数</el-button>
+            <p class="muted">
+              先计算左右画面的视差，再通过 WLS
+              保边平滑生成深度。调整参数后点击“应用并计算”。
+            </p>
+            <el-checkbox v-model="settings.wls_enabled"
+              >启用 WLS 保边视差优化（推荐）</el-checkbox
+            >
+            <label v-if="settings.wls_enabled"
+              >WLS 平滑强度<NumericInput
+                v-model="settings.wls_lambda"
+                :min="100"
+                :max="100000"
+                :step="100"
+                help="越大会更强地传播平滑结果，也可能拉伸三维表面。当前建议从 100 开始，按几何效果对比调整。"
+            /></label>
+            <label v-if="settings.wls_enabled"
+              >WLS 边缘敏感度<NumericInput
+                v-model="settings.wls_sigma"
+                :min="0.3"
+                :max="3"
+                :step="0.1"
+                :precision="1"
+                help="越小越保留弱对比边缘；默认 0.6。调大可能跨越边界，把不同深度连成薄片。"
+            /></label>
+            <p class="muted">
+              平滑可以改善连续表面，但无法保证无纹理或遮挡区域的准确性。空间测量会单独检查匹配可靠性。
+            </p>
+            <label
+              >计算方式<el-select v-model="settings.algorithm"
+                ><el-option label="SGBM（推荐）" value="SGBM" /><el-option
+                  label="BM（基础）"
+                  value="BM" /></el-select></label
+            ><label
+              >视差起点（像素）<NumericInput
+                help="通常保持 0；只有明确知道视差范围时才调整。"
+                v-model="settings.min_disparity"
+                :min="0"
+                :max="256" /></label
+            ><label
+              >视差搜索范围（像素）<NumericInput
+                help="必须是 16 的倍数。扩大范围可以搜索更大的视差，但计算更慢，左侧无效边带也会变宽。"
+                v-model="settings.num_disparities"
+                :min="16"
+                :max="512"
+                :step="16"
+                step-strictly /></label
+            ><label
+              >匹配窗口大小<NumericInput
+                help="必须是奇数。窗口较大通常更平滑，但会丢失小物体和边缘细节。"
+                v-model="settings.block_size"
+                :min="5"
+                :max="51"
+                :step="2" /></label
+            ><label
+              >匹配严格程度<NumericInput
+                help="数值越大越严格，可能减少错误匹配，也会留下更多无效区域。"
+                v-model="settings.uniqueness"
+                :min="0"
+                :max="100" /></label
+            ><label
+              >小噪点过滤范围<NumericInput
+                help="过滤小块孤立的匹配结果；0 表示关闭此项过滤。"
+                v-model="settings.speckle_window"
+                :min="0"
+                :max="1000"
+                :step="10" /></label
+            ><label
+              >噪点判定容差<NumericInput
+                help="配合小噪点过滤使用，一般先保留默认值。"
+                v-model="settings.speckle_range"
+                :min="0"
+                :max="32" /></label
+            ><label
+              >最近显示距离（米）<NumericInput
+                help="只保留该距离之后的有效深度。黑色区域没有可用深度。"
+                v-model="settings.min_depth"
+                :min="0.01"
+                :step="0.1" /></label
+            ><label
+              >最远显示距离（米）<NumericInput
+                help="只保留该距离之前的有效深度；改变范围也会改变颜色图例。"
+                v-model="settings.max_depth"
+                :min="0.1"
+                :max="1000"
+                :step="0.5"
+            /></label>
+          </div>
+          <div class="parameter-actions">
+            <el-button type="primary" @click="applySettings"
+              >应用并计算</el-button
+            >
+          </div>
+        </section>
+      </div>
+      <div class="telemetry" v-if="frame">
+        <span>输入 {{ frame.width }} × {{ frame.height }}</span
+        ><span
+          >采集
+          {{
+            frame.source === "offline"
+              ? "离线图像"
+              : status.camera.paused
+                ? "已暂停"
+                : frame.capture_fps?.toFixed(1) + " FPS"
+          }}</span
+        ><span
+          >处理
+          {{
+            frame.processing_fps === null
+              ? "单帧"
+              : frame.processing_fps.toFixed(1) + " FPS"
+          }}</span
+        ><span>{{ frame.processing_ms.toFixed(1) }} ms / 帧</span
+        ><span>时间差 {{ frame.skew_ms?.toFixed(2) ?? "不适用" }} ms</span
+        ><span>有深度估计 {{ (frame.valid_ratio * 100).toFixed(1) }}%</span
+        ><span v-if="frame.quality?.measurement_valid_ratio != null"
+          >独立匹配支持
+          {{ (frame.quality.measurement_valid_ratio * 100).toFixed(1) }}%</span
+        ><span class="mono">帧 {{ frame.id.slice(0, 8) }}</span>
+      </div>
+    </section>
+
+    <template v-if="page === 3">
+      <section class="panel">
+        <div class="toolbar">
+          <el-button type="primary" :disabled="!frame" @click="freeze"
+            >定格当前画面，开始测量</el-button
+          ><el-radio-group
+            v-model="measureMode"
+            @change="
+              selected = [];
+              measurement = null;
+            "
+            ><el-radio-button value="point">单点测距</el-radio-button
+            ><el-radio-button value="distance">两点距离</el-radio-button
+            ><el-radio-button value="region"
+              >矩形区域</el-radio-button
+            ></el-radio-group
+          ><el-button
+            @click="
+              selected = [];
+              measurement = null;
+            "
+            >清除测量</el-button
+          ><label class="inline-label"
+            >距离提醒值（米）<NumericInput
+              help="当选中位置的深度低于此值时提醒；它不是两点之间的长度阈值。"
+              v-model="warning"
+              :min="0.01"
+              :step="0.1"
+          /></label>
+        </div>
+        <p class="muted">
+          先点击“定格当前画面”，再点击图像选择位置。测两点距离时依次点击两点；测区域时点击矩形的两个对角。没有有效深度的位置无法测量。
+        </p>
+        <div class="measurement-stage" v-if="frozen">
+          <div class="measure-image-wrap">
+            <img
+              ref="measurementImage"
+              :src="frozen.images.left"
+              @click="clickMeasure"
+              alt="冻结的左摄像头画面（已校正）"
+            /><svg
+              v-if="selected.length === 2"
+              class="measurement-overlay"
+              :viewBox="`0 0 ${frozen.width} ${frozen.height}`"
+            >
+              <rect
+                v-if="measureMode === 'region'"
+                :x="Math.min(selected[0][0], selected[1][0])"
+                :y="Math.min(selected[0][1], selected[1][1])"
+                :width="Math.abs(selected[1][0] - selected[0][0])"
+                :height="Math.abs(selected[1][1] - selected[0][1])"
+                fill="#2469dc33"
+                stroke="#f7c857"
+                stroke-width="3"
+              />
+              <line
+                v-else
+                :x1="selected[0][0]"
+                :y1="selected[0][1]"
+                :x2="selected[1][0]"
+                :y2="selected[1][1]"
+                stroke="#f7c857"
+                stroke-width="3"
+              /></svg
+            ><span
+              class="marker"
+              v-for="(p, i) in selected"
+              :key="i"
+              :style="{
+                left: (p[0] / frozen.width) * 100 + '%',
+                top: (p[1] / frozen.height) * 100 + '%',
+              }"
+              >{{ i + 1 }}</span
+            >
+          </div>
+        </div>
+        <div class="empty" v-else>请先定格画面，再点击图像开始测量</div>
+        <p v-if="frozen" class="mono">
+          冻结帧 {{ frozen.id }} · {{ frozen.width }} × {{ frozen.height }}
+        </p>
+      </section>
+      <section class="panel" v-if="measurement">
+        <h2>测量结果 · 米</h2>
+        <el-alert
+          v-if="measurement.warning"
+          title="所选位置比距离提醒值更近，这不是测量失败"
+          type="error"
+          :closable="false"
+        />
+        <p v-for="(p, i) in measurement.points_m" :key="i">
+          点 {{ Number(i) + 1 }}：X {{ p[0].toFixed(4) }} · Y
+          {{ p[1].toFixed(4) }} · Z {{ p[2].toFixed(4) }} m
+        </p>
+        <p v-if="measurement.distance_m !== null" class="result-number">
+          空间距离 {{ measurement.distance_m.toFixed(4) }} m
+        </p>
+        <p v-if="measurement.region">
+          有效像素 {{ measurement.region.count }} · 中位深度
+          {{ measurement.region.median_m.toFixed(4) }} m · 最近
+          {{ measurement.region.nearest_m.toFixed(4) }} m · 最远
+          {{ measurement.region.farthest_m.toFixed(4) }} m
+        </p>
+      </section>
+    </template>
+
+    <section v-if="page === 4" class="workspace-page cloud-workspace">
+      <div class="cloud-layout">
+        <CloudViewer :cloud="cloud" :size="cloudSize" :mode="cloudMode" />
+        <section class="panel parameter-panel">
+          <div class="parameter-scroll">
+            <div class="cloud-capture-panel">
+              <div>
+                <h2>预览与拍摄</h2>
+                <p class="muted">
+                  调整摄像头后直接拍摄。拖动左侧点云只改变观察角度，不会采集新图像。
+                </p>
+                <div class="toolbar">
+                  <el-button
+                    @click="resumeCloudPreview"
+                    :disabled="mode !== 'camera'"
+                    >开启 / 恢复实时预览</el-button
+                  ><el-button type="primary" @click="makeCloud">{{
+                    mode === "camera"
+                      ? "拍摄最新画面并生成点云"
+                      : "用当前离线图像生成点云"
+                  }}</el-button>
+                </div>
+                <p class="muted">
+                  {{
+                    freezeLock
+                      ? "当前画面已定格，可恢复预览或直接重新拍摄。"
+                      : "预览随实时画面更新；下方点云不会自动替换。"
+                  }}
+                </p>
+                <p v-if="cloudSource" class="muted">
+                  左侧点云来源：{{
+                    cloudSource.source === "camera" ? "摄像头采集" : "离线图像"
+                  }}
+                  · {{ cloudSource.width }} × {{ cloudSource.height }} ·
+                  图像编号
+                  {{ cloudSource.id.slice(0, 8) }}
+                </p>
+              </div>
+              <ImagePanel
+                :title="freezeLock ? '当前定格画面' : '当前实时预览'"
+                :src="frame?.images.left"
+              />
+            </div>
+
+            <h2>三维点云设置</h2>
+
+            <p class="muted">
+              点云包含 WLS
+              平滑估计；平滑的颜色不代表几何准确。可以切回“相机原视角”对照原图，旋转后观察深度结构。
+            </p>
+            <el-alert
+              v-if="cloud?.source_quality && cloud.source_quality.source_points"
+              :closable="false"
+              type="info"
+              :title="
+                '生成时的源点云：' +
+                (
+                  (cloud.source_quality.supported_points /
+                    cloud.source_quality.source_points) *
+                  100
+                ).toFixed(1) +
+                '% 有独立匹配支持，' +
+                (
+                  (cloud.source_quality.estimated_points /
+                    cloud.source_quality.source_points) *
+                  100
+                ).toFixed(1) +
+                '% 为平滑估计。点多不等于测量可靠。'
+              "
+            />
+            <p v-if="cloud">
+              当前 {{ cloud.count.toLocaleString() }} 点<span
+                v-if="cloud.before"
+              >
+                · 处理前 {{ cloud.before.toLocaleString() }} 点</span
+              >
+            </p>
+            <label
+              >着色<el-select v-model="cloudMode"
+                ><el-option label="原图颜色" value="rgb" /><el-option
+                  label="深度"
+                  value="depth" /></el-select></label
+            ><label
+              >显示点大小（相对）<el-slider
+                v-model="cloudSize"
+                :min="1"
+                :max="6"
+                :step="0.5" /></label
+            ><label
+              >采样间距（米）<NumericInput
+                help="0.005 米等于 5 毫米。间距越大，点越少、细节越少；0 表示不降采样。"
+                v-model="cloudFilter.voxel"
+                :min="0"
+                :max="1"
+                :step="0.001"
+                :precision="3" /></label
+            ><label
+              >保留的最近距离（米）<NumericInput
+                help="删除比这个距离更近的点。若裁掉了目标，可以恢复原始点云。"
+                v-model="cloudFilter.z_min"
+                :min="0"
+                :step="0.1" /></label
+            ><label
+              >保留的最远距离（米）<NumericInput
+                help="删除更远的背景点，例如缩小到 1 米可尝试保留近处物体。"
+                v-model="cloudFilter.z_max"
+                :min="0.01"
+                :step="0.5" /></label
+            ><el-checkbox v-model="cloudFilter.outliers"
+              >清除孤立噪点</el-checkbox
+            ><el-checkbox v-model="cloudFilter.plane"
+              >移除最大平面（可能移除桌面或棋盘）</el-checkbox
+            ><el-button :disabled="!cloud?.id" @click="filterCloud"
+              >应用筛选与精简</el-button
+            ><el-button
+              :disabled="!cloud?.id"
+              @click="
+                task(async () => {
+                  cloud = await api(
+                    '/clouds/' + cloud!.id + '/restore',
+                    'POST',
+                  );
+                })
+              "
+              >撤销处理，恢复原始点云</el-button
+            ><a
+              v-if="cloud?.id"
+              :href="'/api/clouds/' + cloud.id + '/export'"
+              class="download"
+              >导出彩色 PLY</a
+            >
+            <p class="muted">
+              网页最多显示 12 万点；处理与导出使用完整点云。坐标：X 向右、Y
+              向下、Z 向前，单位米。
+            </p>
+          </div>
+        </section>
+      </div>
+    </section>
+
+    <template v-if="page === 5">
+      <section class="panel">
+        <h2>物体不动，移动摄像头拍摄</h2>
+        <p class="muted">
+          把物体放稳，整台双目摄像头一起移动，两个镜头之间的位置不能改变。相邻画面尽量保留至少三分之二的相同内容；停稳后再拍摄。无需填写旋转轴或角度。
+        </p>
+        <div class="input-grid">
+          <label>任务名称<el-input v-model="scanName" /></label>
+          <label
+            >保留的最近距离（米）<NumericInput
+              v-model="scanNear"
+              :min="0.05"
+              :max="100"
+              :step="0.05"
+              help="用于保留目标并自动计算扫描所需的视差搜索范围；请填写物体可能达到的最近距离。"
+          /></label>
+          <label
+            >保留的最远距离（米）<NumericInput
+              v-model="scanFar"
+              :min="0.1"
+              :max="100"
+              :step="0.1"
+              help="设为略大于物体距离，减少远处背景。每张还需在图上选取物体。"
+          /></label>
+        </div>
+        <div class="toolbar">
+          <el-button type="primary" @click="createScan">创建扫描任务</el-button>
+          <el-select placeholder="恢复移动相机任务" @change="restoreScan"
+            ><el-option
+              v-for="s in scans.filter((s) => s.mode === 'moving_camera')"
+              :key="s.id"
+              :label="s.name"
+              :value="s.id"
+          /></el-select>
+        </div>
+        <p class="muted">
+          先用带图案、不反光的物体试拍 3～5
+          张。白墙、透明或反光物体缺少可靠深度，可能无法对齐。旧版旋转任务的文件仍保留在数据管理中。
+        </p>
+      </section>
+      <template v-if="scan"
+        ><section class="panel">
+          <h2>{{ scan.name }}</h2>
+          <el-steps
+            :active="scan.fused ? 3 : scan.views.length ? 2 : 1"
+            finish-status="success"
+            ><el-step title="创建任务" /><el-step
+              title="移动相机并拍摄" /><el-step
+              title="配准并检查融合" /><el-step title="尝试网格重建"
+          /></el-steps>
+          <div class="toolbar">
+            <el-button @click="resumeScan">继续预览 / 移动相机</el-button>
+            <el-button @click="freezeScan">相机已停稳 · 定格画面</el-button>
+            <el-button
+              type="primary"
+              :disabled="!scanFrozen?.metric || !scanRegion || busy"
+              @click="captureView"
+              >保存选中物体的视角</el-button
+            ><el-button :disabled="scan.views.length < 2" @click="fuse"
+              >对齐并合并各个视角</el-button
+            ><el-button
+              :disabled="!scan.fused"
+              @click="
+                task(async () => {
+                  const r = await api('/scans/' + scan.id + '/mesh', 'POST');
+                  scanModel = r.download;
+                  ElMessage.success(
+                    `已生成 ${r.triangles} 个三角形，请检查表面质量`,
+                  );
+                  await refresh();
+                })
+              "
+              >尝试生成表面模型</el-button
+            >
+          </div>
+          <p>
+            已保存
+            {{ scan.views.length }}
+            个视角。每次定格后，在下方画面点击物体区域的两个对角，再保存视角。保存第二张起会自动检查与上一张的对齐；失败时不会加入任务。
+          </p>
+          <section v-if="scanDiagnostic" class="scan-diagnostic">
+            <el-alert
+              :closable="false"
+              :type="
+                ['scan_ready', 'scan_accepted'].includes(scanDiagnostic.code)
+                  ? 'success'
+                  : 'error'
+              "
+              :title="
+                scanDiagnostic.code === 'scan_ready'
+                  ? '本张已按任务距离重新计算，可选取物体后保存。'
+                  : scanDiagnostic.code === 'scan_accepted'
+                    ? '本次视角已通过检查并保存。'
+                    : scanIssueText[scanDiagnostic.code] ||
+                      scanDiagnostic.message
+              "
+            />
+            <p class="muted">
+              检查阶段：{{
+                scanStageLabels[scanDiagnostic.stage] || scanDiagnostic.stage
+              }}。失败视角不会加入融合。
+            </p>
+            <div class="scan-diagnostic-grid">
+              <template
+                v-for="(value, key) in scanDiagnostic.metrics"
+                :key="key"
+                ><div v-if="scanMetricLabels[String(key)]">
+                  <span>{{ scanMetricLabels[String(key)] }}</span><strong>{{
+                    scanMetricValue(typeof value === "number" ? value : null)
+                  }}</strong>
+                </div></template
+              >
+            </div>
+            <p v-if="scanDiagnostic.attempt_id" class="muted">
+              诊断记录：{{
+                scanDiagnostic.attempt_id
+              }}。失败帧和原因已保存，可在数据管理中查看。
+            </p>
+          </section>
+          <div class="angle-list">
+            <el-tag
+              v-for="(v, index) in scan.views"
+              :key="v.id"
+              closable
+              @close="
+                task(async () => {
+                  scan = await api(
+                    '/scans/' + scan.id + '/views/' + v.id,
+                    'DELETE',
+                  );
+                  scanCloud = null;
+                  scanModel = '';
+                  await refresh();
+                })
+              "
+              ><span
+                class="clickable"
+                @click="
+                  task(async () => {
+                    scanCloud = await api(
+                      '/scans/' + scan.id + '/cloud?view_id=' + v.id,
+                    );
+                    scanModel = '';
+                  })
+                "
+                >视角 {{ Number(index) + 1 }} ·
+                {{ v.count.toLocaleString() }} 点</span
+              ></el-tag
+            >
+          </div>
+          <el-table v-if="scan.reports.length" :data="scan.reports"
+            ><el-table-column prop="view" label="视角" /><el-table-column
+              prop="inliers"
+              label="可靠特征匹配数" /><el-table-column
+              prop="fitness"
+              label="对齐重叠比例" /><el-table-column
+              prop="rmse"
+              label="对齐误差（米）"
+          /></el-table>
+          <div class="toolbar" v-if="scan.fused">
+            <a
+              class="download"
+              :href="'/api/files/scans/' + scan.id + '/fused.ply'"
+              >导出融合点云</a
+            ><a
+              class="download"
+              v-if="
+                files.some((f) => f.path === 'scans/' + scan.id + '/mesh.ply')
+              "
+              :href="'/api/files/scans/' + scan.id + '/mesh.ply'"
+              >导出网格 PLY</a
+            >
+          </div>
+        </section>
+        <div class="scan-view">
+          <CloudViewer
+            :cloud="scanCloud"
+            :size="2"
+            mode="rgb"
+            :model-url="scanModel"
+          />
+          <section class="panel">
+            <h2>
+              {{
+                scanFrozen
+                  ? "已定格：点击物体的两个对角"
+                  : freezeLock
+                    ? "画面已暂停：继续预览后再拍下一张"
+                    : "实时预览：物体不动，移动整台摄像头"
+              }}
+            </h2>
+            <p class="muted">
+              {{
+                scanFrozen
+                  ? scanRegion
+                    ? "蓝框内的点将保存。再次点击可重新选择。"
+                    : "先点击物体区域的左上角，再点击右下角；尽量避开桌面和背景。"
+                  : freezeLock
+                    ? "点击“继续预览 / 移动相机”，看到画面更新后再调整拍摄位置。"
+                    : "每次小幅移动，保持物体完整可见；停稳后点击“定格画面”。"
+              }}
+            </p>
+            <div class="scan-image-select">
+              <img
+                v-if="scanFrozen?.images.left || frame?.images.left"
+                :src="scanFrozen?.images.left || frame?.images.left"
+                alt="扫描目标选择"
+                @click="selectScanRegion"
+                draggable="false"
+              />
+              <div
+                v-if="scanFrozen && scanRegion"
+                class="scan-target-box"
+                :style="{
+                  left: scanRegion[0] * 100 + '%',
+                  top: scanRegion[1] * 100 + '%',
+                  width: (scanRegion[2] - scanRegion[0]) * 100 + '%',
+                  height: (scanRegion[3] - scanRegion[1]) * 100 + '%',
+                }"
+              ></div>
+              <span
+                v-if="scanFrozen && scanCorners.length === 1"
+                class="scan-target-mark"
+                :style="{
+                  left: scanCorners[0][0] * 100 + '%',
+                  top: scanCorners[0][1] * 100 + '%',
+                }"
+                >+</span
+              >
+            </div>
+          </section>
+        </div></template
+      >
+    </template>
+
+    <template v-if="page === 6"
+      ><section class="panel">
+        <div class="toolbar">
+          <el-input
+            v-model="fileSearch"
+            placeholder="按路径筛选：calibrations / frames / clouds / scans"
+            clearable
+          /><el-button @click="task(refresh)">刷新列表</el-button>
+        </div>
+        <p class="muted">
+          浮点视差、深度和三维坐标保存于 metric.npz；PNG
+          用于预览，不能替代原始米制深度。删除任务关联文件可能使任务无法恢复。
+        </p>
+        <el-table :data="visibleFiles" :max-height="650"
+          ><el-table-column
+            prop="path"
+            label="已保存的文件"
+            min-width="350"
+          /><el-table-column label="大小" width="130"
+            ><template #default="{ row }"
+              >{{ (row.size / 1024).toFixed(1) }} KB</template
+            ></el-table-column
+          ><el-table-column label="操作" width="250"
+            ><template #default="{ row }"
+              ><el-button link @click="inspectFile(row.path)">预览</el-button
+              ><a :href="'/api/files/' + row.path" class="table-link">导出</a
+              ><el-button
+                v-if="row.path.startsWith('calibrations/')"
+                link
+                @click="
+                  task(async () => {
+                    calib = await api(
+                      '/calibration/import',
+                      'POST',
+                      await api('/files/' + row.path),
+                    );
+                    ElMessage.success('已载入，请重新计算图像');
+                  })
+                "
+                >载入</el-button
+              ><el-button link type="danger" @click="deleteFile(row.path)"
+                >删除</el-button
+              ></template
+            ></el-table-column
+          ></el-table
+        >
+      </section></template
+    >
+    <footer v-if="page !== 2 && page !== 4">
+      Binocular Stereo ·
+      {{
+        frame
+          ? `当前数据 ${frame.source === "camera" ? "实时摄像头" : "离线图像"} / 帧 ${frame.id.slice(0, 8)}`
+          : "等待真实输入数据"
+      }}
+    </footer>
+  </main>
+  <el-dialog
+    :model-value="!!modelPreview"
+    title="三维文件预览"
+    width="90%"
+    @close="modelPreview = ''"
+    destroy-on-close
+    ><CloudViewer :cloud="null" :size="2" mode="rgb" :model-url="modelPreview"
+  /></el-dialog>
+  <el-dialog
+    :model-value="!!preview"
+    title="数据预览"
+    width="80%"
+    @close="preview = ''"
+    destroy-on-close
+    ><img
+      v-if="preview.startsWith('/api/')"
+      :src="preview"
+      class="preview-image"
+    />
+    <pre v-else>{{ preview }}</pre>
+  </el-dialog>
+</template>
