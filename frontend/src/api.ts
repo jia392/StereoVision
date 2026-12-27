@@ -7,6 +7,16 @@ export interface ScanDiagnostic {
   attempt_id?: string;
   frame_id?: string;
 }
+// Readiness refers to a recent tracked stereo pair, not to the visual smoothness of depth.
+export interface ScanTracking {
+  state: string;
+  can_capture: boolean;
+  can_freeze?: boolean;
+  message: string;
+  image?: string | null;
+  sequence?: number;
+  metrics?: Record<string, number | null>;
+}
 // Carry structured diagnostics through the same error path as ordinary request failures.
 export class ApiError extends Error {
   // Preserve the backend detail object for stage-specific UI feedback.

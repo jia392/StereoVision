@@ -1170,3 +1170,10 @@ main.fixed-workbench {
 .scan-diagnostic-grid span {
   color: #61758b;
 }
+
+/* Tracking readiness stays visible beside the capture actions. */
+.scan-tracking { margin: 16px 0; }
+.tracking-metrics { display: flex; flex-wrap: wrap; gap: 12px 24px; margin-top: 12px; color: #526982; font-size: 14px; }
+
+/* Candidate thumbnails identify saved image pairs before any 3D processing. */
+.scan-candidate-thumb { width: 88px; height: 60px; object-fit: cover; border-radius: 4px; margin-top: 6px; }

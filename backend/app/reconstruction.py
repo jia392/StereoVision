@@ -150,6 +150,9 @@ def scene_features(frame):
     Detect across the full stationary scene before checking each keypoint
     for depth support; object cropping must not limit camera tracking features.
     """
+    # Batch jobs reuse observations while keeping only a few complete metric frames in memory.
+    if "_scene_features" in frame:
+        return frame["_scene_features"]
     points, descriptors = image_features(frame["left"])
     support = frame.get("measurement_mask", frame["mask"]) & np.isfinite(
         motion_geometry(frame)
@@ -308,7 +311,22 @@ def estimate_motion(current, previous):
         )
         pixels.append(kp1[m.queryIdx].pt)
     source, pixels = np.asarray(source, np.float64), np.asarray(pixels, np.float64)
-    matrix = rectified_camera_matrix(current["calibration"])
+    return pose_from_correspondences(source, pixels, current["calibration"], metrics)
+
+
+def pose_from_correspondences(source, pixels, calibration, metrics):
+    """Fit and validate metric PnP for both captured pairs and continuous tracks.
+
+    source contains reference-frame XYZ and pixels contains current observations.
+    Return current-to-reference pose with unchanged inlier and residual limits.
+    """
+    source = np.asarray(source, np.float64)
+    pixels = np.asarray(pixels, np.float64)
+    if len(source) < 15:
+        raise RegistrationFailure(
+            "scan_depth_low", "depth", "Fewer than 15 metric tracking anchors", metrics
+        )
+    matrix = rectified_camera_matrix(calibration)
     # Make RANSAC sampling repeatable when inspecting the same saved image pair.
     cv2.setRNGSeed(0)
     try:
@@ -330,7 +348,7 @@ def estimate_motion(current, previous):
             metrics,
         ) from error
     count = 0 if inliers is None else len(inliers)
-    metrics.update(pnp_inliers=count, matches=len(supported), inliers=count)
+    metrics.update(pnp_inliers=count, matches=len(source), inliers=count)
     if not ok or count < 15 or count / len(source) < 0.3:
         raise RegistrationFailure(
             "scan_pnp_failed",
@@ -412,13 +430,26 @@ def supported_cloud(frame, voxel=0.006, depth_range=None):
     return p.voxel_down_sample(voxel)
 
 
-def register_view(current, previous, previous_pose, depth_range=None):
+def register_view(
+    current,
+    previous,
+    previous_pose,
+    depth_range=None,
+    tracked_pose=None,
+    tracking_report=None,
+):
     """Refine feature initialization against the preceding stationary scene and compose poses.
 
     Initialize with feature-based PnP, refine with scene ICP, then validate
     overlap and correction size. Return current-to-task pose and diagnostics.
     """
-    initial, report = estimate_motion(current, previous)
+    if tracked_pose is None:
+        initial, report = estimate_motion(current, previous)
+    else:
+        # The tracker supplies a validated current-to-task pose for this exact frozen pair.
+        initial = np.linalg.inv(np.asarray(previous_pose)) @ np.asarray(tracked_pose)
+        report = dict(tracking_report or {})
+        report["continuous_tracking"] = True
     # Registration must use the same declared working distances as the scan, not distant background.
     source, target = (
         supported_cloud(current, depth_range=depth_range),
@@ -471,6 +502,82 @@ def register_view(current, previous, previous_pose, depth_range=None):
         )
     report.update(fitness=reg.fitness, rmse=reg.inlier_rmse)
     return np.asarray(previous_pose) @ reg.transformation, report
+
+
+def register_against_views(
+    current, references, depth_range=None, tracked_pose=None, tracking_report=None
+):
+    """Try several accepted references without lowering any PnP or ICP limits.
+
+    Each reference carries its measured local-to-task pose. Only candidates that
+    pass the existing geometric checks can compete; conflicting valid poses fail.
+    """
+    accepted, failures = [], []
+    for reference in references:
+        # If a tracked initializer fails, independently verified image matching may recover it.
+        initializers = [tracked_pose, None] if tracked_pose is not None else [None]
+        for initializer in initializers:
+            try:
+                pose, report = register_view(
+                    current,
+                    reference["frame"],
+                    reference["pose"],
+                    depth_range=depth_range,
+                    tracked_pose=initializer,
+                    tracking_report=tracking_report
+                    if initializer is not None
+                    else None,
+                )
+                report.update(reference_id=reference["id"])
+                accepted.append((pose, report))
+                break
+            except RegistrationFailure as error:
+                failures.append(error)
+    if not accepted:
+        if failures:
+            # Preserve the most informative failed geometric check for the diagnostics panel.
+            failure = max(
+                failures,
+                key=lambda item: (
+                    item.detail["stage"] == "icp",
+                    item.detail["metrics"].get("pnp_inliers", 0),
+                ),
+            )
+            failure.detail["metrics"].update(
+                reference_candidates=len(references), reference_matches=0
+            )
+            raise failure
+        raise RegistrationFailure(
+            "scan_reference_missing",
+            "reference",
+            "No saved reference has compatible calibration and disparity coverage",
+            dict(reference_candidates=0),
+        )
+    accepted.sort(
+        key=lambda item: (
+            -item[1]["fitness"],
+            item[1]["rmse"],
+            -item[1].get("inliers", 0),
+        )
+    )
+    best_pose, best_report = accepted[0]
+    for pose, _ in accepted[1:]:
+        relative = np.linalg.inv(best_pose) @ pose
+        angle = np.arccos(np.clip((np.trace(relative[:3, :3]) - 1) / 2, -1, 1))
+        if np.linalg.norm(relative[:3, 3]) > 0.05 or angle > np.deg2rad(10):
+            raise RegistrationFailure(
+                "scan_reference_conflict",
+                "geometry",
+                "Validated reference poses disagree; fusion was not accepted",
+                dict(
+                    reference_candidates=len(references),
+                    reference_matches=len(accepted),
+                ),
+            )
+    best_report.update(
+        reference_candidates=len(references), reference_matches=len(accepted)
+    )
+    return best_pose, best_report
 
 
 def object_cloud(frame, region, near, far):

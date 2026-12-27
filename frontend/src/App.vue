@@ -45,7 +45,17 @@ const pairs = ref<any[]>([]),
   files = ref<any[]>([]),
   scans = ref<any[]>([]);
 const scanDiagnostic = ref<ScanDiagnostic | null>(null);
-// Translate stable backend error codes; retain diagnostic metrics for the failed stage.
+const scanPreview = ref<Frame | null>(null);
+const scanPreviewActive = ref(false);
+const scanSelectionId = ref("");
+const previewFresh = ref(false);
+let previewTimer: ReturnType<typeof setInterval> | undefined;
+let previewVersion = 0;
+let previewRequest = false;
+let previewReceivedAt = 0;
+const candidateStatusLabels: Record<string, string> = {
+  draft: "待选框", pending: "待处理", processing: "处理中", accepted: "已采用", rejected: "未采用",
+};
 const scanIssueText: Record<string, string> = {
   scan_range_unavailable:
     "物体距离太近，当前分辨率无法覆盖所需视差。请后退，或增大任务的最近距离。",
@@ -53,6 +63,7 @@ const scanIssueText: Record<string, string> = {
     "这张定格图的视差范围不足，请重新点击“定格画面”，程序会按任务距离重新计算。",
   scan_reference_range:
     "上一张已保存视角的视差范围不足，不能作为配准基准。请删除旧视角并重新定格拍摄，或创建新任务。",
+  scan_reference_conflict: "多个参考视角给出的位置不一致，本次未保存。请增加重叠或回到已有视角附近重拍。",
   scan_reference_low:
     "当前帧可用于定位的可靠特征不足 15 个，尚不能作为扫描基准。请检查深度、改善纹理或调整拍摄距离。",
   scan_features_low:
@@ -74,71 +85,6 @@ const scanIssueText: Record<string, string> = {
   scan_reference_missing: "上一张视角的原始帧文件缺失，请恢复文件或新建任务。",
   scan_input_failed: "扫描数据无法读取，请查看后端错误和保存的诊断记录。",
 };
-const scanMetricLabels: Record<string, string> = {
-  current_features: "本张图像特征数",
-  previous_features: "上一张图像特征数",
-  image_features: "图像特征数",
-  reliable_features: "可靠深度特征数",
-  current_reliable_features: "本张可靠深度特征数",
-  previous_reliable_features: "上一张可靠深度特征数",
-  ratio_matches: "通过相似度检查的匹配",
-  mutual_matches: "双向确认的图像匹配",
-  depth_matches: "有上一张深度支持的匹配",
-  both_depth_matches: "两张都有深度的匹配",
-  dense_depth_matches: "原始密集视差支持的匹配",
-  stereo_extra_depth_matches: "额外立体特征验证的匹配",
-  icp_near_m: "ICP 工作距离下限（米）",
-  icp_far_m: "ICP 工作距离上限（米）",
-  pnp_inliers: "通过位姿验证的匹配",
-  reprojection_rmse_px: "投影误差（像素）",
-  maximum_disparities: "当前分辨率允许的最大范围",
-  near_m: "任务最近距离（米）",
-  fitness: "ICP 重叠比例（至少 0.30）",
-  rmse: "ICP 误差（米，至多 0.020）",
-  icp_correction_m: "ICP 平移修正（米，至多 0.050）",
-  icp_correction_deg: "ICP 旋转修正（度，至多 10）",
-  current_scene_points: "本张可靠场景点",
-  previous_scene_points: "上一张可靠场景点",
-  num_disparities: "实际视差搜索范围（像素）",
-  required_disparities: "所需搜索范围（像素）",
-  reliable_depth_ratio: "可靠深度比例",
-};
-const scanStageLabels: Record<string, string> = {
-  stereo: "视差范围",
-  reference: "基准帧质量",
-  features: "图像特征",
-  matching: "图像匹配",
-  depth: "深度支持",
-  pnp: "相机位姿",
-  geometry: "特征分布",
-  icp: "点云精细配准",
-  target: "目标提取",
-  complete: "完成",
-  capture: "采集帧检查",
-  input: "输入数据检查",
-};
-/** Format diagnostic counts and floating-point metrics for display. */
-function scanMetricValue(value: number | null) {
-  return value == null
-    ? "—"
-    : Number.isInteger(value)
-      ? String(value)
-      : value.toFixed(4);
-}
-/** Expose reference-frame quality before the user saves a scan view. */
-function showScanQuality(frame: Frame) {
-  const metrics = frame.quality?.scan_reference;
-  if (metrics)
-    scanDiagnostic.value = {
-      code:
-        Number(metrics.reliable_features) < 15
-          ? "scan_reference_low"
-          : "scan_ready",
-      stage: "reference",
-      message: "",
-      metrics,
-    };
-}
 /** Translate known service errors into actionable Chinese messages. */
 function friendlyError(message: string): string {
   // Translate known acquisition errors while retaining unknown diagnostic messages.
@@ -369,6 +315,7 @@ onMounted(async () => {
 });
 // Release timers and the socket so leaving the page does not keep background callbacks alive.
 onBeforeUnmount(() => {
+  void stopScanPreview().catch(() => {});
   document.documentElement.classList.remove("workbench-locked");
   alive = false;
   clearTimeout(reconnect);
@@ -600,6 +547,7 @@ async function filterCloud() {
 /** Create a reconstruction task with the selected metric depth limits. */
 async function createScan() {
   await task(async () => {
+    await stopScanPreview();
     scanDiagnostic.value = null;
     scan.value = await api("/scans", "POST", {
       name: scanName.value,
@@ -611,108 +559,183 @@ async function createScan() {
     scanFrozen.value = null;
     scanCorners.value = [];
     await refresh();
-    ElMessage.success("任务已创建。保持物体不动，先开启预览，再定格选取物体。");
+    ElMessage.success("任务已创建。开启预览后可连续保存候选图片，拍完再统一处理。");
   });
 }
-/** Restore live preview so the user can move the complete stereo rig. */
+/** Stop local preview requests without stopping the shared physical camera. */
+function endPreviewPoll() {
+  previewVersion++;
+  clearInterval(previewTimer);
+  previewTimer = undefined;
+  previewFresh.value = false;
+  scanPreviewActive.value = false;
+}
+/** Release obsolete tracker resources while keeping ordinary capture available. */
+async function stopScanPreview() {
+  const id = scan.value?.id;
+  endPreviewPoll();
+  if (id) await api(`/scans/${id}/tracking/stop`, "POST");
+}
+/** Read a plain image preview; no pose or depth quality gate is used while collecting. */
+async function pollScanPreview(id: string, version: number) {
+  previewFresh.value = Date.now() - previewReceivedAt < 2000;
+  if (previewRequest) return;
+  previewRequest = true;
+  try {
+    const result: Frame = await api(`/scans/${id}/preview`);
+    if (version !== previewVersion || scan.value?.id !== id || page.value !== 5) return;
+    scanPreview.value = result;
+    previewReceivedAt = Date.now();
+    previewFresh.value = true;
+  } catch {
+    if (version === previewVersion) previewFresh.value = false;
+  } finally {
+    previewRequest = false;
+  }
+}
+/** Resume collection after creation or optional object-rectangle editing. */
+async function beginScanPreview() {
+  await stopScanPreview();
+  await api(`/scans/${scan.value.id}/preview/start`, "POST");
+  scanFrozen.value = null;
+  scanCorners.value = [];
+  scanSelectionId.value = "";
+  freezeLock.value = false;
+  scanPreviewActive.value = true;
+  const id = scan.value.id, version = previewVersion;
+  previewReceivedAt = Date.now();
+  previewTimer = setInterval(() => pollScanPreview(id, version), 350);
+  await pollScanPreview(id, version);
+}
+/** Open image-only preview, without starting continuous localization. */
 async function resumeScan() {
-  await task(async () => {
-    if (!status.value.camera.running)
-      throw new Error("请先到设备连接页连接双目摄像头。");
-    await api("/camera/resume", "POST");
-    await api("/camera/live", "POST");
-    scanFrozen.value = null;
-    scanCorners.value = [];
-    freezeLock.value = false;
-  });
+  await task(beginScanPreview);
 }
-/** Pin a fresh frame and prepare its depth for scan region selection. */
+/** Save one original stereo pair immediately; registration is deferred to the batch job. */
 async function freezeScan() {
   await task(async () => {
-    scanFrozen.value = null;
-    scanCorners.value = [];
-    scanDiagnostic.value = null;
-    const state = await api("/status");
-    if (!state.camera.running) throw new Error("请先连接摄像头。");
-    await api("/camera/resume", "POST");
-    await api("/camera/live", "POST");
-    const deadline = Date.now() + 12000;
-    let fresh = false;
-    // Require a new processed frame before freezing; an old capture must not be relabeled as a new view.
-    while (Date.now() < deadline) {
-      const current = await api("/status");
-      if (current.error || current.camera.error)
-        throw new Error(current.error || current.camera.error);
-      if (current.frame_id && current.frame_id !== state.frame_id) {
-        fresh = true;
-        break;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 150));
-    }
-    if (!fresh) throw new Error("未收到新的深度画面，请检查设备连接。");
-    await api("/camera/freeze", "POST");
-    freezeLock.value = true;
-    const pinned = await api("/frames/latest");
-    scanFrozen.value = await api(
-      `/scans/${scan.value.id}/prepare-frame`,
-      "POST",
-      { frame_id: pinned.id },
-    );
-    frame.value = scanFrozen.value;
-    showScanQuality(scanFrozen.value!);
-    scanCorners.value = [];
+    if (!previewFresh.value) throw new Error("请先开启预览，等画面更新后再拍摄。");
+    const result = await api(`/scans/${scan.value.id}/candidates/capture`, "POST");
+    scan.value = result.scan;
+    scanCloud.value = null;
+    scanModel.value = "";
+    ElMessage.success(`已保存 ${scan.value.candidates.length} 张候选，可继续移动后拍摄。`);
   });
 }
-/** Save the selected object view only after registration checks succeed. */
+/** Open an already saved candidate for optional object selection. */
+async function editScanCandidate(id: string) {
+  await task(async () => {
+    await stopScanPreview();
+    const result = await api(`/scans/${scan.value.id}/candidates/${id}`);
+    scanFrozen.value = result.frame;
+    scanSelectionId.value = id;
+    const region = result.candidate.region;
+    scanCorners.value = region ? [[region[0], region[1]], [region[2], region[3]]] : [];
+    freezeLock.value = true;
+  });
+}
+/** Save only the selection; weak-depth images remain available for later batch processing. */
 async function captureView() {
   await task(async () => {
-    if (!scanFrozen.value || !scanRegion.value)
-      throw new Error("请先定格画面，再点击物体区域的两个对角。");
-    const r = await api(`/scans/${scan.value.id}/views`, "POST", {
-      frame_id: scanFrozen.value.id,
-      region: scanRegion.value,
-    });
-    // Only a successful backend response adds a view; rejected attempts remain diagnostics.
-    scan.value = r.scan;
-    const last = scan.value.views[scan.value.views.length - 1];
-    scanDiagnostic.value = {
-      code: "scan_accepted",
-      stage: "complete",
-      message: "",
-      metrics: last.registration || last.reference_quality || {},
-    };
-    scanCloud.value = r.cloud;
+    if (!scanSelectionId.value || !scanRegion.value) throw new Error("请点击物体区域的两个对角。");
+    scan.value = await api(`/scans/${scan.value.id}/candidates/${scanSelectionId.value}`, "PUT", { region: scanRegion.value });
+    scanCloud.value = null;
     scanModel.value = "";
-    scanFrozen.value = null;
-    scanCorners.value = [];
-    await refresh();
-    ElMessage.success("视角已保存。点击继续预览，小幅移动相机后拍摄下一张。");
+    await beginScanPreview();
+    ElMessage.success("选框已保存，可继续采集。");
   });
 }
-/** Request alignment and fusion of the accepted scan views. */
+/** Build thumbnail URLs for both new captures and legacy saved frames. */
+function candidateThumb(candidate: any) {
+  return candidate.source_frame_id
+    ? `/api/files/frames/${candidate.source_frame_id}/left.png`
+    : `/api/files/scans/${scan.value.id}/candidates/${candidate.id}/left.png`;
+}
+/** Remove a candidate from the job while keeping its original files on disk. */
+async function removeScanCandidate(id: string) {
+  await task(async () => {
+    scan.value = await api(`/scans/${scan.value.id}/candidates/${id}`, "DELETE");
+    scanCloud.value = null;
+    scanModel.value = "";
+    if (scanSelectionId.value === id) await beginScanPreview();
+  });
+}
+/** Recover a long-running batch after a request disconnect or browser reload. */
+async function monitorScanBatch(id: string) {
+  while (scan.value?.id === id && scan.value.batch?.state === "running") {
+    await new Promise(resolve => setTimeout(resolve, 700));
+    if (page.value !== 5 || scan.value?.id !== id) return;
+    scan.value = await api(`/scans/${id}/collection`);
+  }
+  if (scan.value?.id !== id) return;
+  if (scan.value.batch?.state !== "complete")
+    throw new Error(scan.value.batch?.message || "处理已停止，原图已保留。");
+  if (scan.value.fused) scanCloud.value = await api(`/scans/${id}/cloud`);
+  else if (scan.value.views.length) scanCloud.value = await api(`/scans/${id}/cloud?view_id=${scan.value.views[0].id}`);
+}
+/** Poll progress while the server checks candidates and connects valid views. */
 async function fuse() {
   await task(async () => {
-    const r = await api(`/scans/${scan.value.id}/fuse`, "POST", {
-      voxel: 0.004,
-    });
-    scan.value = r.scan;
-    scanCloud.value = r.cloud;
+    if (scanSelectionId.value) {
+      if (!scanRegion.value) throw new Error("请先完成物体选框的两个对角，或继续预览后再处理。");
+      scan.value = await api(`/scans/${scan.value.id}/candidates/${scanSelectionId.value}`, "PUT", { region: scanRegion.value });
+    }
+    await stopScanPreview();
+    scanCloud.value = null;
     scanModel.value = "";
-    await refresh();
+    const id = scan.value.id;
+    let polling = false, finished = false;
+    const timer = setInterval(async () => {
+      if (polling) return;
+      polling = true;
+      try {
+        const state = await api(`/scans/${id}/collection`);
+        if (!finished && scan.value?.id === id) scan.value = state;
+      } catch {} finally { polling = false; }
+    }, 700);
+    try {
+      const result = await api(`/scans/${id}/batch`, "POST");
+      finished = true;
+      scan.value = result.scan;
+      scanCloud.value = result.cloud;
+      scanModel.value = "";
+      await refresh();
+      ElMessage.info(result.scan.batch.message);
+    } catch (error) {
+      // Always refresh the terminal state instead of leaving the last running percentage on screen.
+      let state;
+      try { state = await api(`/scans/${id}/collection`); } catch { throw error; }
+      finished = true;
+      clearInterval(timer);
+      scan.value = state;
+      if (state.batch?.state === "running") {
+        ElMessage.warning("请求连接中断，后台仍在处理；正在恢复进度，请勿重复点击。");
+        await monitorScanBatch(id);
+      } else if (state.batch?.state === "complete") {
+        await monitorScanBatch(id);
+      } else {
+        throw new Error(state.batch?.message || (error as Error).message);
+      }
+    } finally {
+      finished = true;
+      clearInterval(timer);
+    }
   });
 }
 /** Restore a saved task and its available reconstruction result. */
 async function restoreScan(id: string) {
   await task(async () => {
-    scan.value = scans.value.find((s) => s.id === id);
+    await stopScanPreview();
+    scan.value = await api(`/scans/${id}/collection`);
     scanDiagnostic.value = scan.value.last_attempt || null;
     scanFrozen.value = null;
     scanCorners.value = [];
     scanModel.value = "";
     scanCloud.value = null;
     const s = scan.value;
+    if (s.batch?.state === "running") { await monitorScanBatch(id); return; }
     if (s.fused) scanCloud.value = await api("/scans/" + id + "/cloud");
-    else if (s.views.length)
+    else if (s.views.length && (!s.batch || s.batch.state === "complete"))
       scanCloud.value = await api(
         "/scans/" + id + "/cloud?view_id=" + s.views[0].id,
       );
@@ -747,6 +770,7 @@ async function inspectFile(name: string) {
 }
 /** Switch workflow pages and clear transient interaction state. */
 function changePage(i: number) {
+  if (page.value === 5 && i !== 5) { void stopScanPreview().catch(() => {}); freezeLock.value = false; }
   page.value = i;
   if (i === 6) task(refresh);
 }
@@ -1599,138 +1623,55 @@ function changePage(i: number) {
           张。白墙、透明或反光物体缺少可靠深度，可能无法对齐。旧版旋转任务的文件仍保留在数据管理中。
         </p>
       </section>
-      <template v-if="scan"
-        ><section class="panel">
+      <template v-if="scan">
+        <section class="panel">
           <h2>{{ scan.name }}</h2>
-          <el-steps
-            :active="scan.fused ? 3 : scan.views.length ? 2 : 1"
-            finish-status="success"
-            ><el-step title="创建任务" /><el-step
-              title="移动相机并拍摄" /><el-step
-              title="配准并检查融合" /><el-step title="尝试网格重建"
-          /></el-steps>
+          <el-steps :active="scan.batch?.state === 'complete' ? 3 : scan.candidates?.length ? 2 : 1" finish-status="success">
+            <el-step title="创建任务" /><el-step title="采集候选图片" /><el-step title="统一筛选与配准" /><el-step title="查看融合结果" />
+          </el-steps>
           <div class="toolbar">
-            <el-button @click="resumeScan">继续预览 / 移动相机</el-button>
-            <el-button @click="freezeScan">相机已停稳 · 定格画面</el-button>
-            <el-button
-              type="primary"
-              :disabled="!scanFrozen?.metric || !scanRegion || busy"
-              @click="captureView"
-              >保存选中物体的视角</el-button
-            ><el-button :disabled="scan.views.length < 2" @click="fuse"
-              >对齐并合并各个视角</el-button
-            ><el-button
-              :disabled="!scan.fused"
-              @click="
-                task(async () => {
-                  const r = await api('/scans/' + scan.id + '/mesh', 'POST');
-                  scanModel = r.download;
-                  ElMessage.success(
-                    `已生成 ${r.triangles} 个三角形，请检查表面质量`,
-                  );
-                  await refresh();
-                })
-              "
-              >尝试生成表面模型</el-button
-            >
+            <el-button :disabled="busy || scan.batch?.state === 'running'" @click="resumeScan">开启 / 继续预览</el-button>
+            <el-button type="primary" :disabled="busy || scan.batch?.state === 'running' || !scanPreviewActive || !previewFresh" @click="freezeScan">拍摄并保存候选</el-button>
+            <el-button v-if="scanFrozen" :disabled="busy || scan.batch?.state === 'running' || !scanRegion" @click="captureView">保存物体选框</el-button>
+            <el-button type="success" :disabled="busy || scan.batch?.state === 'running' || !scan.candidates?.length" @click="fuse">统一处理并融合</el-button>
+            <el-button :disabled="busy || scan.batch?.state === 'running' || !scan.fused" @click="task(async () => {
+              const result = await api('/scans/' + scan.id + '/mesh', 'POST');
+              scanModel = result.download;
+              await refresh();
+            })">尝试生成表面模型</el-button>
           </div>
-          <p>
-            已保存
-            {{ scan.views.length }}
-            个视角。每次定格后，在下方画面点击物体区域的两个对角，再保存视角。保存第二张起会自动检查与上一张的对齐；失败时不会加入任务。
-          </p>
-          <section v-if="scanDiagnostic" class="scan-diagnostic">
-            <el-alert
-              :closable="false"
-              :type="
-                ['scan_ready', 'scan_accepted'].includes(scanDiagnostic.code)
-                  ? 'success'
-                  : 'error'
-              "
-              :title="
-                scanDiagnostic.code === 'scan_ready'
-                  ? '本张已按任务距离重新计算，可选取物体后保存。'
-                  : scanDiagnostic.code === 'scan_accepted'
-                    ? '本次视角已通过检查并保存。'
-                    : scanIssueText[scanDiagnostic.code] ||
-                      scanDiagnostic.message
-              "
-            />
-            <p class="muted">
-              检查阶段：{{
-                scanStageLabels[scanDiagnostic.stage] || scanDiagnostic.stage
-              }}。失败视角不会加入融合。
-            </p>
-            <div class="scan-diagnostic-grid">
-              <template
-                v-for="(value, key) in scanDiagnostic.metrics"
-                :key="key"
-                ><div v-if="scanMetricLabels[String(key)]">
-                  <span>{{ scanMetricLabels[String(key)] }}</span><strong>{{
-                    scanMetricValue(typeof value === "number" ? value : null)
-                  }}</strong>
-                </div></template
-              >
-            </div>
-            <p v-if="scanDiagnostic.attempt_id" class="muted">
-              诊断记录：{{
-                scanDiagnostic.attempt_id
-              }}。失败帧和原因已保存，可在数据管理中查看。
-            </p>
+          <el-alert :closable="false" type="info" title="先拍完，再统一处理"
+            description="采集不检查定位是否成功。保持物体和背景不动，每次停稳后保存一张。默认保存整幅画面；只重建物体时，可在列表中查看图片并修改选框。" show-icon />
+          <p>已采集 {{ scan.candidates?.length || 0 }} 张候选图片。先拍摄 8～15 张相互重叠的视角，再点击“统一处理并融合”。原图会保留，未采用的图片会显示原因。</p>
+          <section v-if="scan.batch" class="scan-diagnostic" aria-live="polite">
+            <el-alert :closable="false" :type="scan.batch.state === 'failed' ? 'error' : scan.fused ? 'success' : 'info'"
+              :title="scan.batch.message" />
+            <el-progress v-if="scan.batch.state === 'running'" :percentage="Math.min(100, Math.round(100 * (scan.batch.done || 0) / Math.max(scan.batch.total || 1, 1)))" />
+            <p class="muted">采用的视角必须属于同一组可靠连接，并通过位姿、重叠和误差检查。互不相连的视角组不会强行拼接。</p>
           </section>
-          <div class="angle-list">
-            <el-tag
-              v-for="(v, index) in scan.views"
-              :key="v.id"
-              closable
-              @close="
-                task(async () => {
-                  scan = await api(
-                    '/scans/' + scan.id + '/views/' + v.id,
-                    'DELETE',
-                  );
-                  scanCloud = null;
-                  scanModel = '';
-                  await refresh();
-                })
-              "
-              ><span
-                class="clickable"
-                @click="
-                  task(async () => {
-                    scanCloud = await api(
-                      '/scans/' + scan.id + '/cloud?view_id=' + v.id,
-                    );
-                    scanModel = '';
-                  })
-                "
-                >视角 {{ Number(index) + 1 }} ·
-                {{ v.count.toLocaleString() }} 点</span
-              ></el-tag
-            >
-          </div>
-          <el-table v-if="scan.reports.length" :data="scan.reports"
-            ><el-table-column prop="view" label="视角" /><el-table-column
-              prop="inliers"
-              label="可靠特征匹配数" /><el-table-column
-              prop="fitness"
-              label="对齐重叠比例" /><el-table-column
-              prop="rmse"
-              label="对齐误差（米）"
-          /></el-table>
+          <el-table :data="scan.candidates || []" empty-text="还没有候选图片，开启预览后拍摄即可。">
+            <el-table-column label="候选" width="130"><template #default="scope">
+              <span>图片 {{ scope.$index + 1 }}</span><br />
+              <img class="scan-candidate-thumb" :src="candidateThumb(scope.row)" alt="候选缩略图" />
+            </template></el-table-column>
+            <el-table-column label="状态" width="100"><template #default="scope">
+              <el-tag :type="scope.row.status === 'accepted' ? 'success' : scope.row.status === 'rejected' ? 'warning' : 'info'">{{ candidateStatusLabels[scope.row.status] || scope.row.status }}</el-tag>
+            </template></el-table-column>
+            <el-table-column label="独立深度定位点" width="140"><template #default="scope">{{ scope.row.quality?.reliable_features ?? '待计算' }}</template></el-table-column>
+            <el-table-column prop="reason" label="处理说明 / 未采用原因" min-width="280" />
+            <el-table-column label="操作" width="240"><template #default="scope">
+              <el-button size="small" :disabled="busy || scan.batch?.state === 'running'" @click="editScanCandidate(scope.row.id)">查看 / 选框</el-button>
+              <el-button v-if="scope.row.status === 'accepted' && scope.row.view_id" size="small" :disabled="busy || scan.batch?.state === 'running'" @click="task(async () => {
+                scanCloud = await api('/scans/' + scan.id + '/cloud?view_id=' + scope.row.view_id);
+                scanModel = '';
+              })">点云</el-button>
+              <el-button size="small" :disabled="busy || scan.batch?.state === 'running'" @click="removeScanCandidate(scope.row.id)">移除</el-button>
+            </template></el-table-column>
+          </el-table>
           <div class="toolbar" v-if="scan.fused">
-            <a
-              class="download"
-              :href="'/api/files/scans/' + scan.id + '/fused.ply'"
-              >导出融合点云</a
-            ><a
-              class="download"
-              v-if="
-                files.some((f) => f.path === 'scans/' + scan.id + '/mesh.ply')
-              "
-              :href="'/api/files/scans/' + scan.id + '/mesh.ply'"
-              >导出网格 PLY</a
-            >
+            <el-button @click="task(async () => { scanCloud = await api('/scans/' + scan.id + '/cloud'); scanModel = ''; })">查看融合点云</el-button>
+            <a class="download" :href="'/api/files/scans/' + scan.id + '/fused.ply'">导出融合点云</a>
+            <a class="download" v-if="files.some(f => f.path === 'scans/' + scan.id + '/mesh.ply')" :href="'/api/files/scans/' + scan.id + '/mesh.ply'">导出网格 PLY</a>
           </div>
         </section>
         <div class="scan-view">
@@ -1744,27 +1685,27 @@ function changePage(i: number) {
             <h2>
               {{
                 scanFrozen
-                  ? "已定格：点击物体的两个对角"
+                  ? "编辑已保存图片的物体范围"
                   : freezeLock
                     ? "画面已暂停：继续预览后再拍下一张"
-                    : "实时预览：物体不动，移动整台摄像头"
+                    : "采集预览：停稳后拍摄并保存候选"
               }}
             </h2>
             <p class="muted">
               {{
                 scanFrozen
                   ? scanRegion
-                    ? "蓝框内的点将保存。再次点击可重新选择。"
+                    ? "蓝框将用于统一处理时裁剪物体。再次点击可重新选择。"
                     : "先点击物体区域的左上角，再点击右下角；尽量避开桌面和背景。"
                   : freezeLock
-                    ? "点击“继续预览 / 移动相机”，看到画面更新后再调整拍摄位置。"
-                    : "每次小幅移动，保持物体完整可见；停稳后点击“定格画面”。"
+                    ? "点击“开启 / 继续预览”，即可继续采集候选图片。"
+                    : "物体不动，移动整台摄像头；停稳后点击“拍摄并保存候选”，无需等待定位成功。"
               }}
             </p>
             <div class="scan-image-select">
               <img
-                v-if="scanFrozen?.images.left || frame?.images.left"
-                :src="scanFrozen?.images.left || frame?.images.left"
+                v-if="scanFrozen?.images.left || scanPreview?.images.left || frame?.images.left"
+                :src="scanFrozen?.images.left || scanPreview?.images.left || frame?.images.left"
                 alt="扫描目标选择"
                 @click="selectScanRegion"
                 draggable="false"

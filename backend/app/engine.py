@@ -231,7 +231,9 @@ class Engine:
                     "settings",
                     "calibration",
                     "depth_range",
+                    "tracking",
                 ]
+                if k in f
             },
         )
         return dict(folder="frames/" + f["id"])
