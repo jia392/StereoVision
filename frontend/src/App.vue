@@ -201,64 +201,33 @@ watch(page, (value) => {
   );
   window.scrollTo({ top: 0 });
 });
-const settings = reactive({
+// Keep initial values and the reset action in one matching preset.
+const defaultMatchSettings = {
   sgbm_p1: null as number | null,
   sgbm_p2: null as number | null,
-  wls_preserve_verified: true,
+  wls_preserve_verified: false,
   wls_enabled: true,
-  wls_lambda: 100,
-  wls_sigma: 0.6,
+  wls_lambda: 80000,
+  wls_sigma: 1.3,
   wls_confidence: 128,
   lr_max_diff: 1,
   algorithm: "SGBM",
   min_disparity: 0,
   num_disparities: 96,
-  block_size: 5,
+  block_size: 9,
   uniqueness: 10,
   speckle_window: 50,
   speckle_range: 32,
+};
+const settings = reactive({
+  ...defaultMatchSettings,
   min_depth: 0.1,
   max_depth: 5,
 });
-/** Select detail-oriented matching settings without changing depth limits. */
+/** Restore matching defaults while preserving the selected metric depth limits. */
 function resetMatchSettings() {
-  // Restore matching defaults without changing the calibrated depth display range.
-  Object.assign(settings, {
-    algorithm: "SGBM",
-    min_disparity: 0,
-    num_disparities: 96,
-    block_size: 5,
-    sgbm_p1: null,
-    sgbm_p2: null,
-    uniqueness: 10,
-    speckle_window: 50,
-    speckle_range: 32,
-    wls_preserve_verified: true,
-    wls_enabled: true,
-    wls_lambda: 100,
-    wls_sigma: 0.6,
-    wls_confidence: 128,
-    lr_max_diff: 1,
-  });
-}
-/** Select moderate smoothing and a larger matching window for indoor scenes. */
-function useRoomSettings() {
-  // A scene preset changes the same matcher, preserving camera calibration and display distance limits.
-  Object.assign(settings, {
-    algorithm: "SGBM",
-    min_disparity: 0,
-    num_disparities: 96,
-    block_size: 9,
-    sgbm_p1: null,
-    sgbm_p2: null,
-    wls_enabled: true,
-    wls_lambda: 500,
-    wls_sigma: 0.8,
-    wls_preserve_verified: true,
-  });
-  ElMessage.info(
-    "已选室内场景参数。点击“应用并计算”，再重新生成点云；平滑补全仍属于估计。",
-  );
+  Object.assign(settings, defaultMatchSettings);
+  ElMessage.info("已恢复默认匹配参数，请点击“应用并计算”；已有点云需要重新生成。");
 }
 const board = reactive({ cols: 9, rows: 6, square_m: 0.0225 }),
   cloud = ref<Cloud | null>(null),
@@ -1222,8 +1191,7 @@ function changePage(i: number) {
         <section class="panel parameter-panel">
           <div class="parameter-scroll">
             <h2>深度计算设置</h2>
-            <el-button @click="resetMatchSettings">细节优先参数</el-button
-            ><el-button @click="useRoomSettings">室内场景建议参数</el-button>
+            <el-button @click="resetMatchSettings">恢复默认参数</el-button>
             <p class="muted">
               先计算左右画面的视差，再通过 WLS
               保边平滑生成深度。调整参数后点击“应用并计算”。

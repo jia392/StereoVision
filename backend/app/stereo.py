@@ -15,16 +15,16 @@ class MatchSettings(BaseModel):
     algorithm: Literal["SGBM", "BM"] = "SGBM"
     min_disparity: int = Field(0, ge=0, le=256)
     num_disparities: int = Field(96, ge=16, le=512)
-    block_size: int = Field(5, ge=5, le=51)
+    block_size: int = Field(9, ge=5, le=51)
     uniqueness: int = Field(10, ge=0, le=100)
     speckle_window: int = Field(50, ge=0, le=1000)
     speckle_range: int = Field(32, ge=0, le=32)
     sgbm_p1: int | None = Field(None, ge=0, le=1000000)
     sgbm_p2: int | None = Field(None, ge=0, le=1000000)
-    wls_preserve_verified: bool = True
+    wls_preserve_verified: bool = False
     wls_enabled: bool = True
-    wls_lambda: float = Field(100, ge=100, le=100000)
-    wls_sigma: float = Field(0.6, ge=0.3, le=3)
+    wls_lambda: float = Field(80000, ge=100, le=100000)
+    wls_sigma: float = Field(1.3, ge=0.3, le=3)
     wls_confidence: float = Field(128, ge=0, le=255)
     lr_max_diff: float = Field(1.0, ge=0.25, le=3)
     min_depth: float = Field(0.1, gt=0)
@@ -45,35 +45,19 @@ class MatchSettings(BaseModel):
             raise ValueError(
                 "Disparities must be divisible by 16, block size odd, and depth range increasing"
             )
-        p1 = self.sgbm_p1 if self.sgbm_p1 is not None else 8 * self.block_size**2
-        p2 = self.sgbm_p2 if self.sgbm_p2 is not None else 32 * self.block_size**2
+        p1 = self.sgbm_p1 if self.sgbm_p1 is not None else 8 * 3 * self.block_size
+        p2 = self.sgbm_p2 if self.sgbm_p2 is not None else 32 * 3 * self.block_size
         if p2 <= p1:
             raise ValueError("SGBM P2 must exceed P1")
         return self
 
 
 def restore_settings(values):
-    """Update only the former default preset; preserve explicit/custom matching choices.
+    """Load saved choices without replacing them with another matching preset.
 
-    Older saved dictionaries may omit explicit SGBM penalties. Preserve
-    customized effective values while migrating the former default preset.
+    Missing fields use the same defaults as a fresh installation.
+    Explicit penalty values and custom settings remain unchanged.
     """
-    values = dict(values)
-    if "sgbm_p1" not in values and "sgbm_p2" not in values:
-        old_default = (
-            values.get("algorithm", "SGBM") == "SGBM"
-            and values.get("block_size", 9) == 9
-            and values.get("wls_enabled", True)
-            and values.get("wls_lambda", 80000) == 80000
-            and values.get("wls_sigma", 1.3) == 1.3
-        )
-        if old_default:
-            values.update(block_size=5, wls_lambda=100, wls_sigma=0.6)
-        else:
-            # Preserve the effective penalties of previously customized saved settings.
-            block = values.get("block_size", 9)
-            values.update(sgbm_p1=8 * 3 * block, sgbm_p2=32 * 3 * block)
-            values.setdefault("wls_preserve_verified", False)
     return MatchSettings(**values)
 
 
@@ -100,16 +84,16 @@ def process(left, right, calibration, settings):
         matcher = cv2.StereoSGBM_create(
             settings.min_disparity, settings.num_disparities, settings.block_size
         )
-        # Matching uses one grayscale channel; scale default smoothness with window area.
+        # Use the default window-based penalties unless explicit values were saved.
         matcher.setP1(
             settings.sgbm_p1
             if settings.sgbm_p1 is not None
-            else 8 * settings.block_size**2
+            else 8 * 3 * settings.block_size
         )
         matcher.setP2(
             settings.sgbm_p2
             if settings.sgbm_p2 is not None
-            else 32 * settings.block_size**2
+            else 32 * 3 * settings.block_size
         )
         matcher.setPreFilterCap(63)
         matcher.setMode(cv2.STEREO_SGBM_MODE_SGBM)
