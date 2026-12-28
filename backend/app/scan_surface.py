@@ -50,7 +50,7 @@ def compare(points, transform, target, object_region=None):
     return tested, matched, len(cells)
 
 
-def validate_pair(source, target, transform, object_balanced=False):
+def validate_pair(source, target, transform):
     """Require broad bidirectional support in addition to local feature and ICP checks."""
     metrics = {}
     for name, a, b, pose in (
@@ -58,35 +58,12 @@ def validate_pair(source, target, transform, object_balanced=False):
         ("reverse", target, source, np.linalg.inv(transform)),
     ):
         xyz, mask = observed(a)
-        if not object_balanced:
-            points = xyz[mask]
-            if len(points):
-                points = points[
-                    np.linspace(0, len(points) - 1, min(len(points), 6000), dtype=int)
-                ]
-        else:
-            # Preserve measured object coverage when the surrounding scene dominates the image.
-            # Keep the same total sample budget and all existing depth/cell acceptance limits.
-            h, w = mask.shape
-            x0, y0, x1, y1 = a.get("object_region", [0, 0, 1, 1])
-            object_mask = np.zeros_like(mask)
-            object_mask[
-                int(y0 * h) : int(np.ceil(y1 * h)), int(x0 * w) : int(np.ceil(x1 * w))
-            ] = True
-            object_points = xyz[mask & object_mask]
-            background_points = xyz[mask & ~object_mask]
-            count = min(len(object_points), 3000)
-            if len(background_points) < 6000 - count:
-                count = min(len(object_points), 6000 - len(background_points))
-            rng = np.random.default_rng(29)
-            foreground = object_points[
-                rng.choice(len(object_points), count, replace=False)
-            ]
-            background_count = min(len(background_points), 6000 - count)
-            background = background_points[
-                rng.choice(len(background_points), background_count, replace=False)
-            ]
-            points = np.concatenate([foreground, background])
+        points = xyz[mask]
+        points = (
+            points[np.linspace(0, len(points) - 1, min(len(points), 6000), dtype=int)]
+            if len(points)
+            else points
+        )
         tested, matched, cells = compare(points, pose, b)
         ratio = len(matched) / max(len(tested), 1)
         metrics.update(
@@ -106,7 +83,7 @@ def validate_pair(source, target, transform, object_balanced=False):
     return metrics
 
 
-def optimize_poses(poses, adjacency, frames, root, object_guard=None):
+def optimize_poses(poses, adjacency, frames, root):
     """Refine the accepted pose graph and retain the original solution if validation worsens."""
     lib = cloud.o3d()
     registration = lib.pipelines.registration
@@ -151,13 +128,6 @@ def optimize_poses(poses, adjacency, frames, root, object_guard=None):
         for source in nodes:
             for target in adjacency[source]:
                 if target in mapping and source < target:
-                    if object_guard is not None:
-                        object_guard.preserves(
-                            frames(source),
-                            frames(target),
-                            np.linalg.inv(poses[target]) @ poses[source],
-                            np.linalg.inv(proposed[target]) @ proposed[source],
-                        )
                     before = validate_pair(
                         frames(source),
                         frames(target),
@@ -196,7 +166,7 @@ def object_samples(frame):
     return xyz[rows[fitting], cols[fitting]], xyz[rows[~fitting], cols[~fitting]]
 
 
-def refine_poses(poses, adjacency, frames, root, object_guard=None):
+def refine_poses(poses, adjacency, frames, root):
     """Refine accepted scan poses at smaller scales, retaining only independently validated gains."""
     lib = cloud.o3d()
     registration = lib.pipelines.registration
@@ -274,13 +244,6 @@ def refine_poses(poses, adjacency, frames, root, object_guard=None):
             for other in adjacency[node]:
                 if other not in refined:
                     continue
-                if object_guard is not None:
-                    object_guard.preserves(
-                        frames(node),
-                        frames(other),
-                        np.linalg.inv(refined[other]) @ initial,
-                        np.linalg.inv(refined[other]) @ proposed,
-                    )
                 baseline = validate_pair(
                     frames(node), frames(other), np.linalg.inv(refined[other]) @ initial
                 )
@@ -315,11 +278,6 @@ def refine_poses(poses, adjacency, frames, root, object_guard=None):
 def object_observations(frame, region, near, far, voxel=FUSION_INPUT_VOXEL_M):
     """Build scan-only geometry from supported raw stereo, leaving the dense frame untouched."""
     xyz, valid = observed(frame)
-    # Recovery is scan-local; target confirmation continues to use the original observed() mask.
-    valid = valid | (
-        frame.get("scan_recovered_mask", np.zeros_like(valid))
-        & np.isfinite(xyz).all(axis=2)
-    )
     h, w = valid.shape
     x0, y0, x1, y1 = region
     rectangle = np.zeros_like(valid)

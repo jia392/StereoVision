@@ -8,21 +8,13 @@ import shutil
 import threading
 import time
 import traceback
-from dataclasses import asdict
 from functools import lru_cache
 from contextlib import contextmanager
 
 import cv2
 import numpy as np
 
-from . import (
-    calibration,
-    cloud,
-    reconstruction,
-    scan_surface,
-    scan_alignment,
-    scan_reliability,
-)
+from . import calibration, cloud, reconstruction, scan_surface
 from .stereo import MatchSettings, process
 from .storage import path, read_image, save_image, uid, write_json
 
@@ -102,10 +94,6 @@ def failure_reason(error):
         "scan_icp_failed": "点云重叠、对齐误差或位姿修正量未通过检查。",
         "scan_surface_failed": "局部对齐通过，但大范围深度一致性或覆盖不足，未加入融合。",
         "scan_reference_conflict": "多个视角给出的位置互相矛盾，未强行融合。",
-        "scan_object_rgb_low": "物体内预留的独立图像特征不足，无法可靠检查配准。",
-        "scan_object_rgb_failed": "物体图像重投影检查未通过，未强行采用该配准。",
-        "scan_object_anchors_low": "独立物体定位锚点不足，未采用该连接候选。",
-        "scan_object_depth_low": "物体的双向原始深度一致性不足，未强行融合。",
     }.get(code, "尚未找到可靠的配准关系，请增加相邻视角的重叠。")
 
 
@@ -130,44 +118,11 @@ def mutual_count(a, b):
     return max(counts)
 
 
-def object_descriptors(record, image_size):
-    """Keep object matches discoverable when unrelated background features dominate matching."""
-    points, descriptors, _ = record["features"]
-    if descriptors is None:
-        return None
-    width, height = image_size
-    x0, y0, x1, y1 = record["candidate"]["region"]
-    xy = np.array([point.pt for point in points]).reshape(-1, 2)
-    selected = (
-        (xy[:, 0] >= x0 * width)
-        & (xy[:, 0] < x1 * width)
-        & (xy[:, 1] >= y0 * height)
-        & (xy[:, 1] < y1 * height)
-    )
-    return descriptors[selected]
-
-
 def compatible_poses(a, b):
     """Keep the existing five-centimetre/ten-degree consistency bound between references."""
     delta = np.linalg.inv(a) @ b
     angle = np.arccos(np.clip((np.trace(delta[:3, :3]) - 1) / 2, -1, 1))
     return np.linalg.norm(delta[:3, 3]) <= 0.05 and angle <= np.deg2rad(10)
-
-
-def connected_groups(adjacency):
-    """Find independently connected scan groups without inventing transforms between them."""
-    groups, remaining = [], set(adjacency)
-    while remaining:
-        group, queue = set(), [min(remaining)]
-        while queue:
-            node = queue.pop()
-            if node in group:
-                continue
-            group.add(node)
-            queue.extend(set(adjacency[node]) - group)
-        remaining -= group
-        groups.append(group)
-    return groups
 
 
 class BatchReconstructor:
@@ -354,7 +309,6 @@ class BatchReconstructor:
                 f"画面模糊或缺少纹理，清晰度为 {sharpness:.1f}；请停稳并改善照明。"
             )
         features = reconstruction.scene_features(frame)
-        frame["_scene_features"] = features
         points, descriptors, dense = features
         sparse = reconstruction.sparse_stereo_geometry(frame, points, descriptors)
         anchors = dense | np.isfinite(sparse).all(axis=1)
@@ -377,15 +331,7 @@ class BatchReconstructor:
             destination / "metric.npz",
             **{
                 k: frame[k]
-                for k in (
-                    "xyz",
-                    "mask",
-                    "measurement_mask",
-                    "raw_disparity",
-                    "lr_error",
-                    "wls_confidence",
-                )
-                if frame.get(k) is not None
+                for k in ("xyz", "mask", "measurement_mask", "raw_disparity")
             },
         )
         save_image(destination / "left.png", frame["left"])
@@ -479,15 +425,9 @@ class BatchReconstructor:
                 settings=record["settings"],
                 _scene_features=record["features"],
                 object_region=record["candidate"]["region"],
-                _scan_id=record["candidate"]["id"],
             )
             return result
 
-        object_guard = scan_alignment.ObjectAlignment()
-        object_features = [
-            object_descriptors(record, task["calibration"]["image_size"])
-            for record in records
-        ]
         scores = {}
         for i in range(len(records)):
             self.checkpoint()
@@ -495,11 +435,6 @@ class BatchReconstructor:
                 scores[i, j] = mutual_count(
                     records[i]["features"][1], records[j]["features"][1]
                 )
-                if scores[i, j] < 15:
-                    scores[i, j] = max(
-                        scores[i, j],
-                        mutual_count(object_features[i], object_features[j]),
-                    )
             self.progress(
                 task, f"寻找重叠视角 {i + 1}/{len(records)}", i + 1, len(records)
             )
@@ -512,10 +447,11 @@ class BatchReconstructor:
             self.checkpoint()
             for source, target in ((i, j), (j, i)):
                 try:
-                    transform, report = object_guard.register(
+                    transform, report = reconstruction.register_view(
                         frame(source),
                         frame(target),
-                        (task["near"], task["far"]),
+                        np.eye(4),
+                        depth_range=(task["near"], task["far"]),
                     )
                     report.update(
                         scan_surface.validate_pair(
@@ -537,90 +473,17 @@ class BatchReconstructor:
                 task, f"验证配准关系 {number + 1}/{len(pairs)}", number + 1, len(pairs)
             )
         frame.cache_clear()
-        # Keep the established graph as the base. Extra object hypotheses may only
-        # connect separate groups, never add redundant constraints inside a trusted group.
-        initial_groups = connected_groups(adjacency)
-        base_group = max(
-            initial_groups,
-            key=lambda g: (
-                len(g),
-                sum(records[i]["quality"]["reliable_features"] for i in g),
-            ),
-            default=set(),
-        )
-        base_degrees = {i: len(adjacency[i]) for i in base_group}
-        labels = {i: group for group in initial_groups for i in group}
-        bridge_checks = []
-        for number, (i, j) in enumerate(sorted(pairs, key=lambda pair: -scores[pair])):
-            self.checkpoint()
-            if labels[i] is labels[j]:
-                continue
-            self.progress(
-                task,
-                f"尝试连接独立视角组 {number + 1}/{len(pairs)}",
-                number + 1,
-                len(pairs),
-            )
-            for source, target in ((i, j), (j, i)):
-                try:
-                    transform, report = object_guard.register_object(
-                        frame(source), frame(target), (task["near"], task["far"])
-                    )
-                    weight = report["fitness"] / max(report["rmse"], 0.001)
-                    adjacency[source][target] = (transform, weight, report)
-                    adjacency[target][source] = (
-                        np.linalg.inv(transform),
-                        weight,
-                        report,
-                    )
-                    bridge_checks.append(
-                        dict(
-                            source=source, target=target, accepted=True, metrics=report
-                        )
-                    )
-                    merged = labels[i] | labels[j]
-                    for node in merged:
-                        labels[node] = merged
-                    break
-                except reconstruction.RegistrationFailure as error:
-                    failures[i].append(error)
-                    failures[j].append(error)
-                    bridge_checks.append(
-                        dict(
-                            source=source,
-                            target=target,
-                            accepted=False,
-                            failure=error.detail,
-                        )
-                    )
-        write_json(run_folder / "object_bridge_checks.json", bridge_checks)
-        task["batch"]["object_bridge_attempts"] = len(bridge_checks)
-        task["batch"]["object_bridges_accepted"] = sum(
-            check["accepted"] for check in bridge_checks
-        )
-        frame.cache_clear()
-        task["batch"]["object_icp_rejected"] = object_guard.icp_rejected
-        task["batch"]["object_icp_accepted"] = object_guard.icp_accepted
-        # Preserve accepted pair constraints so later checks can be reproduced without re-matching.
-        write_json(
-            run_folder / "registration_graph.json",
-            dict(
-                candidates=[record["candidate"]["id"] for record in records],
-                edges=[
-                    dict(
-                        source=i,
-                        target=j,
-                        transform=edge[0].tolist(),
-                        weight=edge[1],
-                        report=edge[2],
-                    )
-                    for i in adjacency
-                    for j, edge in adjacency[i].items()
-                    if i < j
-                ],
-            ),
-        )
-        components = connected_groups(adjacency)
+        components, remaining = [], set(adjacency)
+        while remaining:
+            component, queue = set(), [next(iter(remaining))]
+            while queue:
+                node = queue.pop()
+                if node in component:
+                    continue
+                component.add(node)
+                queue.extend(set(adjacency[node]) - component)
+            remaining -= component
+            components.append(component)
         components.sort(
             key=lambda group: (
                 len(group),
@@ -628,89 +491,22 @@ class BatchReconstructor:
             ),
             reverse=True,
         )
-        task["batch"]["registration_groups"] = [
-            [records[i]["candidate"]["id"] for i in sorted(group)]
-            for group in components
-        ]
         group = components[0] if components else set()
-        roots = [
-            i
-            for i in (group & base_group or group)
-            if records[i]["quality"]["reliable_features"] >= 15
-        ]
+        roots = [i for i in group if records[i]["quality"]["reliable_features"] >= 15]
         poses, reports, conflicts = {}, {}, set()
-        fixed_nodes = set()
         if roots:
-            index_by_id = {
-                record["candidate"]["id"]: i for i, record in enumerate(records)
-            }
-            saved = {
-                index_by_id[view["id"]]: np.array(view["pose"], float)
-                for view in task.get("views", [])
-                if view["id"] in index_by_id
-            }
-            saved_root = next(
-                (
-                    index_by_id[view["id"]]
-                    for view in task.get("views", [])
-                    if view["id"] in index_by_id and view.get("registration") is None
-                ),
-                None,
-            )
             root = max(
                 roots,
                 key=lambda i: (
-                    base_degrees.get(i, len(adjacency[i])),
+                    len(adjacency[i]),
                     records[i]["quality"]["reliable_features"],
                 ),
             )
-            if saved_root in roots:
-                root = saved_root
-            # Reuse a saved base only after it passes today's independent image/depth
-            # checks and retains a verified path to the root. Failed reuse falls back to a fresh fit.
-            if root in saved and len(saved) >= 2:
-                try:
-                    origin = np.linalg.inv(saved[root])
-                    normalized = {
-                        i: origin @ pose for i, pose in saved.items() if i in group
-                    }
-                    if any(
-                        pose.shape != (4, 4) or not np.isfinite(pose).all()
-                        for pose in normalized.values()
-                    ):
-                        raise ValueError("Invalid saved pose")
-                    trial_edges = {
-                        i: dict(neighbors) for i, neighbors in adjacency.items()
-                    }
-                    verified, lost = object_guard.final_check(
-                        normalized, trial_edges, frame, root
-                    )
-                    if (
-                        not lost
-                        and len(verified) == len(normalized)
-                        and len(verified) >= 2
-                    ):
-                        poses = verified
-                        adjacency = trial_edges
-                        fixed_nodes = set(verified)
-                        for view in task.get("views", []):
-                            if index_by_id.get(view["id"]) in poses:
-                                reports[index_by_id[view["id"]]] = dict(
-                                    view.get("registration") or {},
-                                    reused_verified_pose=True,
-                                )
-                except (
-                    ValueError,
-                    np.linalg.LinAlgError,
-                    reconstruction.RegistrationFailure,
-                ):
-                    pass
             poses[root] = np.eye(4)
             reports[root] = None
             while True:
                 options = [
                     (
-                        node in base_group,
                         max(
                             edge[1]
                             for neighbor, edge in adjacency[node].items()
@@ -723,7 +519,7 @@ class BatchReconstructor:
                 ]
                 if not options:
                     break
-                _, _, node = max(options)
+                _, node = max(options)
                 proposals = [
                     (poses[neighbor] @ edge[0], edge[1], edge[2], neighbor)
                     for neighbor, edge in adjacency[node].items()
@@ -743,52 +539,17 @@ class BatchReconstructor:
                     reference_matches=len(proposals),
                     reference_id=records[proposals[0][3]]["candidate"]["id"],
                 )
-        final_rejections = set()
-        task["batch"]["verified_base_views"] = len(fixed_nodes)
         if len(poses) >= 2:
-            poses, removed = object_guard.final_check(poses, adjacency, frame, root)
-            final_rejections.update(removed)
-            task["batch"]["rejected_connections"] = list(object_guard.rejected_edges)
             self.progress(task, "正在联合优化相机位置并复查整帧深度。", 0, 1)
-            if fixed_nodes:
-                optimized = False
-            else:
-                poses, optimized = scan_surface.optimize_poses(
-                    poses, adjacency, frame, root, object_guard=object_guard
-                )
+            poses, optimized = scan_surface.optimize_poses(
+                poses, adjacency, frame, root
+            )
             task["batch"]["poses_optimized"] = optimized
-            self.progress(task, "正在联合拟合物体图像与原始三维约束。", 0, 1)
-            poses, joint = object_guard.joint_layout(
-                poses, adjacency, frame, root, fixed_nodes=fixed_nodes
-            )
-            task["batch"]["object_joint_refinement"] = joint
-            self.progress(
-                task, "正在用拟合特征细化多参考位姿，并保留独立验收特征。", 0, 1
-            )
-            poses, object_updates = object_guard.refine_layout(
-                poses, adjacency, frame, root, fixed_nodes=fixed_nodes
-            )
-            task["batch"]["object_pose_refinement"] = object_updates
             self.progress(task, "正在细化物体配准并检查独立表面误差。", 0, 1)
-            if fixed_nodes:
-                refinement = []
-            else:
-                poses, refinement = scan_surface.refine_poses(
-                    poses, adjacency, frame, root, object_guard=object_guard
-                )
+            poses, refinement = scan_surface.refine_poses(poses, adjacency, frame, root)
             task["batch"]["surface_refinement"] = refinement
-            self.progress(task, "正在独立复查最终物体图像与三维几何对齐。", 0, 1)
-            poses, removed = object_guard.final_check(poses, adjacency, frame, root)
-            final_rejections.update(removed)
-            task["batch"]["rejected_connections"].extend(object_guard.rejected_edges)
-            task["batch"]["object_final_rejected"] = removed
-            task["batch"]["pose_validation_version"] = (
-                "object_component_bridge_validation_v4"
-            )
             task["batch"]["fusion_input_voxel_m"] = scan_surface.FUSION_INPUT_VOXEL_M
             task["batch"]["fusion_voxel_m"] = scan_surface.FUSION_VOXEL_M
-        if len(poses) >= 2 and task.get("reliability_recovery", True):
-            self._recover(task, records, poses, frame)
         views, fusion_inputs = [], {}
 
         for i, record in enumerate(records):
@@ -798,8 +559,7 @@ class BatchReconstructor:
                 view_id = candidate["id"]
                 destination = path("scans/" + task["id"] + "/" + view_id + ".ply")
                 shutil.copyfile(
-                    record["folder"] / "fusion_input.ply",
-                    destination.with_suffix(".tmp"),
+                    record["folder"] / "fusion_input.ply", destination.with_suffix(".tmp")
                 )
                 destination.with_suffix(".tmp").replace(destination)
                 points = cloud.o3d().io.read_point_cloud(str(destination))
@@ -822,15 +582,10 @@ class BatchReconstructor:
                     )
                 )
             else:
-                if i in final_rejections:
-                    reason = (
-                        "最终组合位姿未通过物体独立 RGB 和原始深度检查，未加入融合。"
-                    )
-                elif i in conflicts:
+                if i in conflicts:
                     reason = "多个参考视角给出的位置互相矛盾，未强行融合。"
                 elif adjacency[i]:
-                    size = next(len(group) for group in components if i in group)
-                    reason = f"位于独立视角组（共 {size} 张），与主组之间没有通过验证的连接，未强行融合。"
+                    reason = "属于另一组视角或缺少可靠连接，未与主组强行拼接。"
                 elif failures[i]:
                     error = max(
                         failures[i],
@@ -886,19 +641,8 @@ class BatchReconstructor:
                 records[i]["candidate"]["reason"] = (
                     f"已采用：跨视角确认 {values['confirmed_points']}/{values['input_points']} 个原始几何点。"
                 )
-                recovered = records[i]["candidate"]["quality"].get(
-                    "recovered_points", 0
-                )
-                if recovered:
-                    records[i]["candidate"]["reason"] += (
-                        f" 独立验证恢复 {recovered} 个原始匹配点。"
-                    )
             task["batch"]["confirmed_surface_points"] = len(merged.points)
-            task["batch"]["geometry_source"] = (
-                "verified_raw_stereo_with_independent_recovery"
-                if task["batch"].get("recovery_recovered_points", 0)
-                else "verified_raw_stereo"
-            )
+            task["batch"]["geometry_source"] = "verified_raw_stereo"
             self.checkpoint()
             cloud.o3d().io.write_point_cloud(str(run_folder / "fused.ply"), merged)
             shutil.copyfile(
@@ -924,59 +668,3 @@ class BatchReconstructor:
         )
         task.pop("last_attempt", None)
         return task
-
-    def _recover(self, task, records, poses, frame, settings=None):
-        """Persist recovery only in the new run; original images and base masks stay unchanged."""
-        settings = settings or scan_reliability.RecoverySettings()
-        self.progress(
-            task, "正在独立验证低置信度原始匹配，保留全局置信度门槛。", 0, len(poses)
-        )
-        masks, details, evidence = scan_reliability.recover(
-            poses,
-            frame,
-            task["near"],
-            task["far"],
-            settings,
-            self.checkpoint,
-            lambda done, total: self.progress(
-                task, f"独立验证低置信度原始匹配 {done}/{total}", done, total
-            ),
-        )
-        for node in poses:
-            folder = records[node]["folder"]
-            with np.load(folder / "metric.npz", allow_pickle=False) as arrays:
-                values = {
-                    k: arrays[k].copy()
-                    for k in arrays.files
-                    if k not in ("scan_recovered_mask", "scan_stereo_verified_mask")
-                }
-            values["scan_recovered_mask"] = masks[node]
-            np.savez_compressed(folder / "metric.npz", **values)
-            np.savez_compressed(
-                folder / "recovery_evidence.npz",
-                **evidence[node],
-                support_view_indices=np.array(list(poses)),
-            )
-            records[node]["candidate"]["quality"].update(details[node])
-        frame.cache_clear()
-        for node in poses:
-            candidate = records[node]["candidate"]
-            points = scan_surface.object_observations(
-                frame(node), candidate["region"], task["near"], task["far"]
-            )
-            cloud.o3d().io.write_point_cloud(
-                str(records[node]["folder"] / "fusion_input.ply"), points
-            )
-            candidate["quality"]["object_points"] = len(points.points)
-        task["batch"].update(
-            recovery_settings=asdict(settings),
-            recovery_h2_candidates=sum(d["h2_candidates"] for d in details.values()),
-            recovery_patch_candidates=sum(
-                d.get("unique_patch_passed", 0) for d in details.values()
-            ),
-            recovery_recovered_points=sum(
-                d["recovered_points"] for d in details.values()
-            ),
-            recovery_confirmation_source="two_original_reliable_views_and_rgb",
-        )
-        return masks, details, evidence
