@@ -236,7 +236,6 @@ const measurementImage = ref<HTMLImageElement>(),
   batchResult = ref<any[]>([]);
 const modelPreview = ref(""),
   scanModel = ref(""),
-  meshBuilding = ref(false),
   autoDetect = ref(true);
 let detectionTimer: ReturnType<typeof setInterval> | undefined;
 let ws: WebSocket | undefined,
@@ -767,7 +766,6 @@ async function restoreScan(id: string) {
       scanCloud.value = await api(
         "/scans/" + id + "/cloud?view_id=" + s.views[0].id,
       );
-    if (s.fused && s.texture_model?.preview) scanModel.value = s.texture_model.preview;
   });
 }
 // Search filters only the displayed list; it does not modify stored project files.
@@ -1474,7 +1472,7 @@ function changePage(i: number) {
 
     <section v-if="page === 4" class="workspace-page cloud-workspace">
       <div class="cloud-layout">
-        <CloudViewer :cloud="cloud" :size="cloudSize" :mode="cloudMode" :show-all-button="true" :show-center-button="false" :display-limit="cloudRenderLimit" />
+        <CloudViewer :cloud="cloud" :size="cloudSize" :mode="cloudMode" :show-all-button="false" :show-source-button="false" :show-center-button="false" :display-limit="cloudRenderLimit" />
         <section class="panel parameter-panel">
           <div class="parameter-scroll">
             <div class="cloud-capture-panel">
@@ -1716,8 +1714,6 @@ function changePage(i: number) {
           <div class="toolbar" v-if="scan.fused">
             <el-button @click="task(async () => { scanCloud = await api('/scans/' + scan.id + '/cloud'); scanModel = ''; })">查看融合点云</el-button>
             <a class="download" :href="'/api/files/scans/' + scan.id + '/fused.ply'">导出融合点云</a>
-            <el-button v-if="scan.texture_model" @click="scanModel = scan.texture_model.preview">查看纹理模型</el-button>
-            <a class="download" v-if="scan.texture_model" :href="scan.texture_model.download">导出纹理模型 ZIP</a>
             <a class="download" v-if="files.some(f => f.path === 'scans/' + scan.id + '/mesh.ply')" :href="'/api/files/scans/' + scan.id + '/mesh.ply'">导出网格 PLY</a>
           </div>
             </section>
@@ -1728,22 +1724,15 @@ function changePage(i: number) {
             <h2>已拍照片 · {{ scan.candidates?.length || 0 }} 张</h2>
             <div class="toolbar scan-process-actions">
             <el-button type="success" :disabled="busy || scan.batch?.state === 'running' || !scan.candidates?.length" @click="fuse">统一处理并融合</el-button>
-            <el-button :loading="meshBuilding" :disabled="busy || scan.batch?.state === 'running' || !scan.fused" @click="task(async () => {
-              meshBuilding = true;
-              try {
+            <el-button :disabled="busy || scan.batch?.state === 'running' || !scan.fused" @click="task(async () => {
               const result = await api('/scans/' + scan.id + '/mesh', 'POST');
-              scanModel = result.preview;
-              scan.texture_model = result;
+              scanModel = result.download;
               await refresh();
-              ElMessage.success('纹理模型已生成，可旋转查看或导出 ZIP。');
-              } finally { meshBuilding = false; }
-            })">生成照片纹理模型</el-button>
+            })">尝试生成表面模型</el-button>
 
             </div>
           </div>
           <p class="muted">先拍摄 8～15 张相互重叠的视角，再统一处理。默认使用整幅画面；只重建物体时，可点“查看 / 选框”。未采用的照片会显示原因，原图保留。</p>
-          <p v-if="scan.texture_model" class="muted">照片纹理来自已采用视角的原始图像。连续网格是表面估计，缺失区域和几何误差仍可能存在；融合点云保留。</p>
-          <p v-if="meshBuilding" class="muted">正在生成网格与照片纹理，请稍候，不必重复点击。</p>
           <section v-if="scan.batch" class="scan-diagnostic" aria-live="polite">
             <el-alert :closable="false" :type="scan.batch.state === 'failed' ? 'error' : scan.fused ? 'success' : 'info'"
               :title="scan.batch.message" />

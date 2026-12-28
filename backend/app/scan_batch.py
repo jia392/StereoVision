@@ -313,7 +313,7 @@ class BatchReconstructor:
         sparse = reconstruction.sparse_stereo_geometry(frame, points, descriptors)
         anchors = dense | np.isfinite(sparse).all(axis=1)
         # Few depth-bearing image features prevent seeding, not collection or reference-based localization.
-        local = reconstruction.object_cloud(
+        local = scan_surface.object_observations(
             frame, candidate["region"], task["near"], task["far"]
         )
         scene_count = len(
@@ -635,9 +635,10 @@ class BatchReconstructor:
             for i, values in surface_stats.items():
                 records[i]["candidate"]["quality"].update(values)
                 records[i]["candidate"]["reason"] = (
-                    f"已采用：跨视角确认 {values['confirmed_points']}/{values['input_points']} 个表面点，已参与加权融合。"
+                    f"已采用：跨视角确认 {values['confirmed_points']}/{values['input_points']} 个原始几何点。"
                 )
             task["batch"]["confirmed_surface_points"] = len(merged.points)
+            task["batch"]["geometry_source"] = "verified_raw_stereo"
             self.checkpoint()
             cloud.o3d().io.write_point_cloud(str(run_folder / "fused.ply"), merged)
             shutil.copyfile(
@@ -663,5 +664,4 @@ class BatchReconstructor:
             rejected=len(task["candidates"]) - count,
         )
         task.pop("last_attempt", None)
-        task.pop("texture_model", None)
         return task

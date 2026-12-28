@@ -23,7 +23,7 @@ from pydantic import BaseModel, Field
 from typing import Literal
 from .engine import Engine, jpeg
 from .storage import ROOT, path, uid, write_json, save_image, read_image
-from . import calibration, cloud, cloud_display, reconstruction, scan_mesh
+from . import calibration, cloud, cloud_display, reconstruction
 from .stereo import MatchSettings
 from .measurement import measure
 from .tracking import ScanTracker
@@ -748,7 +748,6 @@ def invalidate_scan_models(sid, d):
     Delete stale fusion and mesh files so old results cannot appear current.
     """
     d["fused"] = False
-    d.pop("texture_model", None)
     d["reports"] = [
         dict(view=i + 1, **v["registration"])
         for i, v in enumerate(d["views"])
@@ -779,7 +778,6 @@ def validate_scan_region(region):
 
 def pending_collection(d, message):
     """Mark prior selection results stale after candidate inputs change, keeping original files."""
-    d.pop("texture_model", None)
     for item in d["candidates"]:
         if item.get("status") in ("accepted", "rejected", "processing"):
             item.update(status="pending", reason="候选集已更新，等待重新统一处理。")
@@ -1306,29 +1304,27 @@ def fuse(sid: str, b: dict = Body(...)):
     lib.io.write_point_cloud(str(path("scans/" + sid + "/fused.ply")), p)
     path("scans/" + sid + "/mesh.ply").unlink(missing_ok=True)
     d.update(reports=reports, fused=True)
-    d.pop("texture_model", None)
     write_json(path("scans/" + sid + "/scan.json"), d)
     return dict(scan=d, cloud=cloud.preview(p))
 
 
 @app.post("/api/scans/{sid}/mesh")
 def make_mesh(sid: str):
-    """Create a separately versioned photo-textured mesh, preserving fused observations."""
+    """Create an optional untextured PLY surface without changing the fused observations."""
     if not batch_scans.lock.acquire(blocking=False):
-        raise ValueError("正在处理扫描任务，请完成后再生成纹理模型。")
+        raise ValueError("正在处理扫描任务，请完成后再生成表面模型。")
     try:
         d = scan(sid)
         if not d["fused"]:
-            raise ValueError("请先统一处理并检查融合点云，再生成纹理模型。")
+            raise ValueError("请先统一处理并检查融合点云，再生成表面模型。")
         batch_scans.active = sid
         batch_scans.latest = d
-        relative = "scans/" + sid + "/models/" + uid()
-        info = scan_mesh.build(d, path(relative))
-        result = dict(info, preview="/api/files/" + relative + "/model.obj",
-                      download="/api/files/" + relative + "/model.zip")
-        d["texture_model"] = result
-        batch_scans.write(d)
-        return result
+        lib = cloud.o3d()
+        points = lib.io.read_point_cloud(str(path("scans/" + sid + "/fused.ply")))
+        model = reconstruction.mesh(points)
+        lib.io.write_triangle_mesh(str(path("scans/" + sid + "/mesh.ply")), model)
+        return dict(vertices=len(model.vertices), triangles=len(model.triangles),
+                    download="/api/files/scans/" + sid + "/mesh.ply")
     finally:
         batch_scans.active = None
         batch_scans.lock.release()

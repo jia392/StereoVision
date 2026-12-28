@@ -3,8 +3,6 @@ import { onMounted, onBeforeUnmount, ref, watch } from "vue";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { PLYLoader } from "three/examples/jsm/loaders/PLYLoader.js";
-import { OBJLoader } from "three/examples/jsm/loaders/OBJLoader.js";
-import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import type { Cloud } from "../api";
 // Inputs contain backend geometry; camera controls change only its presentation.
 const props = withDefaults(defineProps<{
@@ -14,9 +12,10 @@ const props = withDefaults(defineProps<{
   modelUrl?: string;
   focusSubject?: boolean;
   showAllButton?: boolean;
+  showSourceButton?: boolean;
   showCenterButton?: boolean;
   displayLimit?: number;
-}>(), { showCenterButton: true });
+}>(), { showCenterButton: true, showSourceButton: true });
 const host = ref<HTMLDivElement>();
 // Keep WebGL resources outside Vue reactivity and dispose them when replacing the display.
 let renderer: THREE.WebGLRenderer,
@@ -33,11 +32,10 @@ const sourceViewActive = ref(false);
 const centeredAtSource = ref(false);
 const renderedCount = ref(0);
 const renderFps = ref(0);
-/** Release model textures as well as geometry when switching back to a point cloud. */
+/** Release geometry and materials when replacing the displayed object. */
 function disposeObject(object: THREE.Points | THREE.Mesh) {
   object.geometry.dispose();
-  const material = object.material as THREE.Material & { map?: THREE.Texture };
-  material.map?.dispose();
+  const material = object.material as THREE.Material;
   material.dispose();
 }
 /** Flush pending orbit motion before restoring a precise viewing camera. */
@@ -366,10 +364,6 @@ function draw(fit = true) {
 /** Load a PLY model and ignore stale responses after the selection changes. */
 async function loadModel(url: string, version: number) {
   try {
-    if (url.split("?")[0].endsWith(".obj")) {
-      await loadTexturedModel(url, version);
-      return;
-    }
     const r = await fetch(url);
     if (!r.ok) throw new Error("无法读取 PLY 文件");
     const data = await r.arrayBuffer();
@@ -406,30 +400,6 @@ async function loadModel(url: string, version: number) {
   } catch (e) {
     issue.value = (e as Error).message;
   }
-}
-/** Display an OBJ with its photo atlas; the existing PLY and single-frame paths remain separate. */
-async function loadTexturedModel(url: string, version: number) {
-  const response = await fetch(url);
-  if (!response.ok) throw new Error("无法读取纹理模型");
-  const object = new OBJLoader().parse(await response.text());
-  const geometries: THREE.BufferGeometry[] = [];
-  object.traverse(child => {
-    if (child instanceof THREE.Mesh) geometries.push(child.geometry);
-  });
-  if (!geometries.length) throw new Error("模型没有可显示的三角面");
-  const geometry = geometries.length === 1 ? geometries[0] : mergeGeometries(geometries);
-  if (!geometry) throw new Error("无法组合模型表面");
-  const textureUrl = url.replace(/\.obj(?=\?|$)/, "_0.png");
-  let texture: THREE.Texture;
-  try { texture = await new THREE.TextureLoader().loadAsync(textureUrl); }
-  catch { geometry.dispose(); throw new Error("无法读取照片纹理，请重新生成模型"); }
-  if (version !== loadVersion) { geometry.dispose(); texture.dispose(); return; }
-  texture.colorSpace = THREE.SRGBColorSpace;
-  texture.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
-  points = new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({ map: texture, side: THREE.DoubleSide }));
-  modelInfo.value = `照片纹理网格 · ${(geometry.getAttribute("position").count / 3).toLocaleString()} 个三角形`;
-  scene.add(points);
-  reset();
 }
 // Geometry changes redraw the object; color changes retain the current viewing position.
 watch(
@@ -528,7 +498,7 @@ onBeforeUnmount(() => {
       }}<br />左键拖动旋转 · 右键拖动平移 · 滚轮缩放 · 长度单位：米
     </div>
     <div class="reset-view viewer-actions">
-      <el-button v-if="cloud?.source_camera && !modelUrl" @click="sourceView"
+      <el-button v-if="showSourceButton !== false && cloud?.source_camera && !modelUrl" @click="sourceView"
         >相机原视角</el-button
       ><el-button v-if="showCenterButton !== false" @click="reset()">{{ focusSubject ? '聚焦主体' : '居中查看' }}</el-button
       ><el-button v-if="showAllButton !== false" @click="reset(true)">查看全部点</el-button>
