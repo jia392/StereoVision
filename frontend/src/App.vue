@@ -196,6 +196,8 @@ const cloudRenderLimit = computed(() => {
   return Math.round(cap * cloudDensity.value / 100);
 });
 const scanCloud = ref<Cloud | null>(null),
+  // Scan sprite size changes only the viewer; stored and exported points stay unchanged.
+  scanPointSize = ref(2),
   scan = ref<any>(null),
   scanName = ref("物体扫描"),
   scanNear = ref(0.15),
@@ -1704,7 +1706,7 @@ function changePage(i: number) {
           <CloudViewer
             :cloud="scanCloud"
             :focus-subject="true"
-            :size="2"
+            :size="scanPointSize"
             mode="rgb"
             :model-url="scanModel"
           />
@@ -1716,6 +1718,10 @@ function changePage(i: number) {
             <a class="download" :href="'/api/files/scans/' + scan.id + '/fused.ply'">导出融合点云</a>
             <a class="download" v-if="files.some(f => f.path === 'scans/' + scan.id + '/mesh.ply')" :href="'/api/files/scans/' + scan.id + '/mesh.ply'">导出网格 PLY</a>
           </div>
+          <label v-if="scanCloud && !scanModel">显示点大小：{{ scanPointSize.toFixed(1) }}
+            <el-slider v-model="scanPointSize" :min="0.5" :max="6" :step="0.1" />
+          </label>
+          <p v-if="scanCloud && !scanModel" class="muted">仅调整显示点大小，不补点，不改变点云数据和导出结果。</p>
             </section>
           </div>
         </section>

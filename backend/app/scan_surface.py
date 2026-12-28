@@ -5,6 +5,10 @@ import numpy as np
 from .calibration import rectified_camera_matrix
 from . import cloud, reconstruction
 
+# Fusion preserves raw observations; registration keeps its separate coarse-to-fine clouds.
+FUSION_INPUT_VOXEL_M = 0.0
+FUSION_VOXEL_M = 0.001
+
 
 def observed(frame):
     """Return raw stereo XYZ and its independent measurement support."""
@@ -271,7 +275,7 @@ def refine_poses(poses, adjacency, frames, root):
     return refined, details
 
 
-def object_observations(frame, region, near, far, voxel=0.0015):
+def object_observations(frame, region, near, far, voxel=FUSION_INPUT_VOXEL_M):
     """Build scan-only geometry from supported raw stereo, leaving the dense frame untouched."""
     xyz, valid = observed(frame)
     h, w = valid.shape
@@ -291,7 +295,8 @@ def object_observations(frame, region, near, far, voxel=0.0015):
     points.colors = lib.utility.Vector3dVector(
         frame["left"][valid][:, ::-1].astype(float) / 255
     )
-    return points.voxel_down_sample(voxel)
+    # A zero spacing keeps every reliable observation for scan fusion.
+    return points.voxel_down_sample(voxel) if voxel > 0 else points
 
 
 def surface_matches(points, pose, target):
@@ -319,7 +324,7 @@ def surface_matches(points, pose, target):
     return matched[accepted], residual[accepted], variance[accepted]
 
 
-def fuse_supported(inputs, poses, frames, voxel=0.002):
+def fuse_supported(inputs, poses, frames, voxel=FUSION_VOXEL_M):
     """Fuse independently supported raw geometry without inserting points or smoothing positions."""
     all_points, all_colors, all_weights = [], [], []
     statistics = {}

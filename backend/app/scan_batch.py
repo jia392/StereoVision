@@ -312,8 +312,8 @@ class BatchReconstructor:
         points, descriptors, dense = features
         sparse = reconstruction.sparse_stereo_geometry(frame, points, descriptors)
         anchors = dense | np.isfinite(sparse).all(axis=1)
-        # Few depth-bearing image features prevent seeding, not collection or reference-based localization.
-        local = scan_surface.object_observations(
+        # Fusion keeps raw object samples; scene ICP and pose refinement build their own clouds.
+        fusion_input = scan_surface.object_observations(
             frame, candidate["region"], task["near"], task["far"]
         )
         scene_count = len(
@@ -336,13 +336,16 @@ class BatchReconstructor:
         )
         save_image(destination / "left.png", frame["left"])
         save_image(destination / "right.png", frame["right"])
-        cloud.o3d().io.write_point_cloud(str(destination / "local.ply"), local)
+        cloud.o3d().io.write_point_cloud(
+            str(destination / "fusion_input.ply"), fusion_input
+        )
         quality = dict(
             image_features=len(points),
             reliable_features=int(anchors.sum()),
             reliable_depth_ratio=float(frame["measurement_mask"].mean()),
             scene_points=scene_count,
-            object_points=len(local.points),
+            object_points=len(fusion_input.points),
+            fusion_input_voxel_m=scan_surface.FUSION_INPUT_VOXEL_M,
             sharpness=sharpness,
         )
         candidate.update(
@@ -545,7 +548,8 @@ class BatchReconstructor:
             self.progress(task, "正在细化物体配准并检查独立表面误差。", 0, 1)
             poses, refinement = scan_surface.refine_poses(poses, adjacency, frame, root)
             task["batch"]["surface_refinement"] = refinement
-            task["batch"]["fusion_voxel_m"] = 0.002
+            task["batch"]["fusion_input_voxel_m"] = scan_surface.FUSION_INPUT_VOXEL_M
+            task["batch"]["fusion_voxel_m"] = scan_surface.FUSION_VOXEL_M
         views, fusion_inputs = [], {}
 
         for i, record in enumerate(records):
@@ -555,7 +559,7 @@ class BatchReconstructor:
                 view_id = candidate["id"]
                 destination = path("scans/" + task["id"] + "/" + view_id + ".ply")
                 shutil.copyfile(
-                    record["folder"] / "local.ply", destination.with_suffix(".tmp")
+                    record["folder"] / "fusion_input.ply", destination.with_suffix(".tmp")
                 )
                 destination.with_suffix(".tmp").replace(destination)
                 points = cloud.o3d().io.read_point_cloud(str(destination))
