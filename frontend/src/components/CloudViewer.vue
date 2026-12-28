@@ -7,15 +7,16 @@ import { OBJLoader } from "three/examples/jsm/loaders/OBJLoader.js";
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import type { Cloud } from "../api";
 // Inputs contain backend geometry; camera controls change only its presentation.
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   cloud: Cloud | null;
   size: number;
   mode: string;
   modelUrl?: string;
   focusSubject?: boolean;
   showAllButton?: boolean;
+  showCenterButton?: boolean;
   displayLimit?: number;
-}>();
+}>(), { showCenterButton: true });
 const host = ref<HTMLDivElement>();
 // Keep WebGL resources outside Vue reactivity and dispose them when replacing the display.
 let renderer: THREE.WebGLRenderer,
@@ -529,7 +530,7 @@ onBeforeUnmount(() => {
     <div class="reset-view viewer-actions">
       <el-button v-if="cloud?.source_camera && !modelUrl" @click="sourceView"
         >相机原视角</el-button
-      ><el-button @click="reset()">{{ focusSubject ? '聚焦主体' : '居中查看' }}</el-button
+      ><el-button v-if="showCenterButton !== false" @click="reset()">{{ focusSubject ? '聚焦主体' : '居中查看' }}</el-button
       ><el-button v-if="showAllButton !== false" @click="reset(true)">查看全部点</el-button>
     </div>
     <div v-if="issue" class="viewer-error">{{ issue }}</div>

@@ -1474,7 +1474,7 @@ function changePage(i: number) {
 
     <section v-if="page === 4" class="workspace-page cloud-workspace">
       <div class="cloud-layout">
-        <CloudViewer :cloud="cloud" :size="cloudSize" :mode="cloudMode" :show-all-button="false" :display-limit="cloudRenderLimit" />
+        <CloudViewer :cloud="cloud" :size="cloudSize" :mode="cloudMode" :show-all-button="true" :show-center-button="false" :display-limit="cloudRenderLimit" />
         <section class="panel parameter-panel">
           <div class="parameter-scroll">
             <div class="cloud-capture-panel">
