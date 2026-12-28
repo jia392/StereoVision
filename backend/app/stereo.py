@@ -1,7 +1,6 @@
 """Compute optimized disparity, metric depth, and measurement reliability."""
 
 import time
-from typing import Literal
 
 import cv2
 import numpy as np
@@ -12,7 +11,7 @@ from .calibration import rectify, rectification_support
 
 # One validated parameter model is shared by live, offline, and scan preparation requests.
 class MatchSettings(BaseModel):
-    algorithm: Literal["SGBM", "BM"] = "SGBM"
+    # Retired algorithm fields in saved settings are ignored; processing always uses SGBM.
     min_disparity: int = Field(0, ge=0, le=256)
     num_disparities: int = Field(96, ge=16, le=512)
     block_size: int = Field(9, ge=5, le=51)
@@ -80,26 +79,23 @@ def process(left, right, calibration, settings):
         raise ValueError("Image width too small for disparity search range")
     gl = cv2.cvtColor(left, cv2.COLOR_BGR2GRAY)
     gr = cv2.cvtColor(right, cv2.COLOR_BGR2GRAY)
-    if settings.algorithm == "SGBM":
-        matcher = cv2.StereoSGBM_create(
-            settings.min_disparity, settings.num_disparities, settings.block_size
-        )
-        # Use the default window-based penalties unless explicit values were saved.
-        matcher.setP1(
-            settings.sgbm_p1
-            if settings.sgbm_p1 is not None
-            else 8 * 3 * settings.block_size
-        )
-        matcher.setP2(
-            settings.sgbm_p2
-            if settings.sgbm_p2 is not None
-            else 32 * 3 * settings.block_size
-        )
-        matcher.setPreFilterCap(63)
-        matcher.setMode(cv2.STEREO_SGBM_MODE_SGBM)
-    else:
-        matcher = cv2.StereoBM_create(settings.num_disparities, settings.block_size)
-        matcher.setMinDisparity(settings.min_disparity)
+    # Use one SGBM pipeline for live depth, saved frames, and multi-view preparation.
+    matcher = cv2.StereoSGBM_create(
+        settings.min_disparity, settings.num_disparities, settings.block_size
+    )
+    # Use the default window-based penalties unless explicit values were saved.
+    matcher.setP1(
+        settings.sgbm_p1
+        if settings.sgbm_p1 is not None
+        else 8 * 3 * settings.block_size
+    )
+    matcher.setP2(
+        settings.sgbm_p2
+        if settings.sgbm_p2 is not None
+        else 32 * 3 * settings.block_size
+    )
+    matcher.setPreFilterCap(63)
+    matcher.setMode(cv2.STEREO_SGBM_MODE_SGBM)
     matcher.setDisp12MaxDiff(1)
     matcher.setUniquenessRatio(settings.uniqueness)
     matcher.setSpeckleWindowSize(settings.speckle_window)

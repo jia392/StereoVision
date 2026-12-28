@@ -742,10 +742,10 @@ def scan_cloud(sid: str, view_id: str | None = None):
 
 
 def invalidate_scan_models(sid, d):
-    """Remove derived fusion and mesh results after accepted views change.
+    """Remove derived fusion results after accepted views change.
 
     Update derived state whenever the view list changes.
-    Delete stale fusion and mesh files so old results cannot appear current.
+    Delete stale fusion files so old results cannot appear current.
     """
     d["fused"] = False
     d["reports"] = [
@@ -753,8 +753,7 @@ def invalidate_scan_models(sid, d):
         for i, v in enumerate(d["views"])
         if v.get("registration")
     ]
-    for name in ["fused.ply", "mesh.ply"]:
-        path("scans/" + sid + "/" + name).unlink(missing_ok=True)
+    path("scans/" + sid + "/fused.ply").unlink(missing_ok=True)
 
 
 # View rectangles are normalized to [0,1] so browser display scaling does not change selection.
@@ -1302,32 +1301,9 @@ def fuse(sid: str, b: dict = Body(...)):
         if v.get("registration")
     ]
     lib.io.write_point_cloud(str(path("scans/" + sid + "/fused.ply")), p)
-    path("scans/" + sid + "/mesh.ply").unlink(missing_ok=True)
     d.update(reports=reports, fused=True)
     write_json(path("scans/" + sid + "/scan.json"), d)
     return dict(scan=d, cloud=cloud.preview(p))
-
-
-@app.post("/api/scans/{sid}/mesh")
-def make_mesh(sid: str):
-    """Create an optional untextured PLY surface without changing the fused observations."""
-    if not batch_scans.lock.acquire(blocking=False):
-        raise ValueError("正在处理扫描任务，请完成后再生成表面模型。")
-    try:
-        d = scan(sid)
-        if not d["fused"]:
-            raise ValueError("请先统一处理并检查融合点云，再生成表面模型。")
-        batch_scans.active = sid
-        batch_scans.latest = d
-        lib = cloud.o3d()
-        points = lib.io.read_point_cloud(str(path("scans/" + sid + "/fused.ply")))
-        model = reconstruction.mesh(points)
-        lib.io.write_triangle_mesh(str(path("scans/" + sid + "/mesh.ply")), model)
-        return dict(vertices=len(model.vertices), triangles=len(model.triangles),
-                    download="/api/files/scans/" + sid + "/mesh.ply")
-    finally:
-        batch_scans.active = None
-        batch_scans.lock.release()
 
 
 @app.get("/api/files")

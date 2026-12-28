@@ -622,26 +622,3 @@ def fuse_views(views, voxel=0.004):
         transformed.transform(np.asarray(pose))
         merged += transformed
     return filter_cloud(merged, voxel=voxel, outliers=True)
-
-
-def mesh(p, depth=8):
-    """Estimate oriented normals and attempt Poisson surface reconstruction.
-
-    Input is a fused cloud with enough surface samples for normal estimation.
-    Return an inferred triangle mesh cropped to the observed cloud bounds.
-    """
-    lib = o3d()
-    if len(p.points) < 1000:
-        raise ValueError("At least 1000 clean fused points required for meshing")
-    p.estimate_normals(lib.geometry.KDTreeSearchParamHybrid(radius=0.03, max_nn=30))
-    p.orient_normals_consistent_tangent_plane(30)
-    m, density = lib.geometry.TriangleMesh.create_from_point_cloud_poisson(
-        p, depth=depth
-    )
-    # Poisson can extrapolate beyond observed surfaces; trim its least supported boundary vertices.
-    m.remove_vertices_by_mask(np.asarray(density) < np.quantile(density, 0.03))
-    m = m.crop(p.get_axis_aligned_bounding_box())
-    m.compute_vertex_normals()
-    if not len(m.triangles):
-        raise ValueError("Surface reconstruction produced no triangles")
-    return m

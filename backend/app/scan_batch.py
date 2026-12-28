@@ -652,7 +652,6 @@ class BatchReconstructor:
                 path("scans/" + task["id"] + "/fused.ply")
             )
             task["fused"] = True
-        path("scans/" + task["id"] + "/mesh.ply").unlink(missing_ok=True)
         count = len(views)
         message = f"处理完成：采用 {count}/{len(task['candidates'])} 张，" + (
             "已生成融合点云。"

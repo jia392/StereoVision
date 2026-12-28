@@ -158,7 +158,6 @@ const defaultMatchSettings = {
   wls_sigma: 1.3,
   wls_confidence: 128,
   lr_max_diff: 1,
-  algorithm: "SGBM",
   min_disparity: 0,
   num_disparities: 96,
   block_size: 9,
@@ -237,7 +236,6 @@ const measurementImage = ref<HTMLImageElement>(),
   fileSearch = ref(""),
   batchResult = ref<any[]>([]);
 const modelPreview = ref(""),
-  scanModel = ref(""),
   autoDetect = ref(true);
 let detectionTimer: ReturnType<typeof setInterval> | undefined;
 let ws: WebSocket | undefined,
@@ -584,7 +582,6 @@ async function createScan() {
       far: scanFar.value,
     });
     scanCloud.value = null;
-    scanModel.value = "";
     scanFrozen.value = null;
     scanCorners.value = [];
     await refresh();
@@ -647,7 +644,6 @@ async function freezeScan() {
     const result = await api(`/scans/${scan.value.id}/candidates/capture`, "POST");
     scan.value = result.scan;
     scanCloud.value = null;
-    scanModel.value = "";
     ElMessage.success(`已保存 ${scan.value.candidates.length} 张候选，可继续移动后拍摄。`);
   });
 }
@@ -669,7 +665,6 @@ async function captureView() {
     if (!scanSelectionId.value || !scanRegion.value) throw new Error("请点击物体区域的两个对角。");
     scan.value = await api(`/scans/${scan.value.id}/candidates/${scanSelectionId.value}`, "PUT", { region: scanRegion.value });
     scanCloud.value = null;
-    scanModel.value = "";
     await beginScanPreview();
     ElMessage.success("选框已保存，可继续采集。");
   });
@@ -685,7 +680,6 @@ async function removeScanCandidate(id: string) {
   await task(async () => {
     scan.value = await api(`/scans/${scan.value.id}/candidates/${id}`, "DELETE");
     scanCloud.value = null;
-    scanModel.value = "";
     if (scanSelectionId.value === id) await beginScanPreview();
   });
 }
@@ -711,7 +705,6 @@ async function fuse() {
     }
     await stopScanPreview();
     scanCloud.value = null;
-    scanModel.value = "";
     const id = scan.value.id;
     let polling = false, finished = false;
     const timer = setInterval(async () => {
@@ -727,7 +720,6 @@ async function fuse() {
       finished = true;
       scan.value = result.scan;
       scanCloud.value = result.cloud;
-      scanModel.value = "";
       await refresh();
       ElMessage.info(result.scan.batch.message);
     } catch (error) {
@@ -759,7 +751,6 @@ async function restoreScan(id: string) {
     scanDiagnostic.value = scan.value.last_attempt || null;
     scanFrozen.value = null;
     scanCorners.value = [];
-    scanModel.value = "";
     scanCloud.value = null;
     const s = scan.value;
     if (s.batch?.state === "running") { await monitorScanBatch(id); return; }
@@ -1273,11 +1264,6 @@ function changePage(i: number) {
               平滑可以改善连续表面，但无法保证无纹理或遮挡区域的准确性。空间测量会单独检查匹配可靠性。
             </p>
             <label
-              >计算方式<el-select v-model="settings.algorithm"
-                ><el-option label="SGBM（推荐）" value="SGBM" /><el-option
-                  label="BM（基础）"
-                  value="BM" /></el-select></label
-            ><label
               >视差起点（像素）<NumericInput
                 help="通常保持 0；只有明确知道视差范围时才调整。"
                 v-model="settings.min_disparity"
@@ -1520,10 +1506,6 @@ function changePage(i: number) {
 
             <h2>三维点云设置</h2>
 
-            <p class="muted">
-              点云包含 WLS
-              平滑估计；平滑的颜色不代表几何准确。可以切回“相机原视角”对照原图，旋转后观察深度结构。
-            </p>
             <el-alert
               v-if="cloud?.source_quality && cloud.source_quality.source_points"
               :closable="false"
@@ -1702,26 +1684,24 @@ function changePage(i: number) {
             <section class="scan-result-panel">
               <h3>{{ scan.fused ? '融合结果' : '视角预览（尚未融合）' }}</h3>
               <div class="scan-result-stage">
-                <template v-if="scanCloud || scanModel">
+                <template v-if="scanCloud">
           <CloudViewer
             :cloud="scanCloud"
             :focus-subject="true"
             :size="scanPointSize"
             mode="rgb"
-            :model-url="scanModel"
           />
                 </template>
                 <div v-else class="scan-result-empty">先采集图片，再点击下方“统一处理并融合”。<br />生成的点云会显示在这里。</div>
               </div>
           <div class="toolbar" v-if="scan.fused">
-            <el-button @click="task(async () => { scanCloud = await api('/scans/' + scan.id + '/cloud'); scanModel = ''; })">查看融合点云</el-button>
+            <el-button @click="task(async () => { scanCloud = await api('/scans/' + scan.id + '/cloud'); })">查看融合点云</el-button>
             <a class="download" :href="'/api/files/scans/' + scan.id + '/fused.ply'">导出融合点云</a>
-            <a class="download" v-if="files.some(f => f.path === 'scans/' + scan.id + '/mesh.ply')" :href="'/api/files/scans/' + scan.id + '/mesh.ply'">导出网格 PLY</a>
           </div>
-          <label v-if="scanCloud && !scanModel">显示点大小：{{ scanPointSize.toFixed(1) }}
+          <label v-if="scanCloud">显示点大小：{{ scanPointSize.toFixed(1) }}
             <el-slider v-model="scanPointSize" :min="0.5" :max="6" :step="0.1" />
           </label>
-          <p v-if="scanCloud && !scanModel" class="muted">仅调整显示点大小，不补点，不改变点云数据和导出结果。</p>
+          <p v-if="scanCloud" class="muted">仅调整显示点大小，不补点，不改变点云数据和导出结果。</p>
             </section>
           </div>
         </section>
@@ -1730,11 +1710,6 @@ function changePage(i: number) {
             <h2>已拍照片 · {{ scan.candidates?.length || 0 }} 张</h2>
             <div class="toolbar scan-process-actions">
             <el-button type="success" :disabled="busy || scan.batch?.state === 'running' || !scan.candidates?.length" @click="fuse">统一处理并融合</el-button>
-            <el-button :disabled="busy || scan.batch?.state === 'running' || !scan.fused" @click="task(async () => {
-              const result = await api('/scans/' + scan.id + '/mesh', 'POST');
-              scanModel = result.download;
-              await refresh();
-            })">尝试生成表面模型</el-button>
 
             </div>
           </div>
@@ -1759,7 +1734,6 @@ function changePage(i: number) {
               <el-button size="small" :disabled="busy || scan.batch?.state === 'running'" @click="editScanCandidate(scope.row.id)">查看 / 选框</el-button>
               <el-button v-if="scope.row.status === 'accepted' && scope.row.view_id" size="small" :disabled="busy || scan.batch?.state === 'running'" @click="task(async () => {
                 scanCloud = await api('/scans/' + scan.id + '/cloud?view_id=' + scope.row.view_id);
-                scanModel = '';
               })">点云</el-button>
               <el-button size="small" :disabled="busy || scan.batch?.state === 'running'" @click="removeScanCandidate(scope.row.id)">移除</el-button>
             </template></el-table-column>
