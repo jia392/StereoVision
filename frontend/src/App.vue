@@ -11,6 +11,7 @@ import {
 import { ElMessage, ElMessageBox } from "element-plus";
 import {
   api,
+  loadCloudDisplay,
   ApiError,
   type ScanDiagnostic,
   type Frame,
@@ -177,7 +178,9 @@ function resetMatchSettings() {
 }
 const board = reactive({ cols: 9, rows: 6, square_m: 0.0225 }),
   cloud = ref<Cloud | null>(null),
-  cloudSize = ref(2),
+  cloudSize = ref(1.2),
+  cloudDisplayMode = ref("full"),
+  cloudDensity = ref(100),
   cloudMode = ref("rgb"),
   cloudFilter = reactive({
     voxel: 0.005,
@@ -186,6 +189,12 @@ const board = reactive({ cols: 9, rows: 6, square_m: 0.0225 }),
     z_max: 5,
     plane: false,
   });
+// Density controls only the shuffled display buffer; stored/exported coordinates remain complete.
+const cloudRenderLimit = computed(() => {
+  const available = cloud.value?.displayed || 0;
+  const cap = cloudDisplayMode.value === "preview" ? Math.min(120000, available) : available;
+  return Math.round(cap * cloudDensity.value / 100);
+});
 const scanCloud = ref<Cloud | null>(null),
   scan = ref<any>(null),
   scanName = ref("物体扫描"),
@@ -227,6 +236,7 @@ const measurementImage = ref<HTMLImageElement>(),
   batchResult = ref<any[]>([]);
 const modelPreview = ref(""),
   scanModel = ref(""),
+  meshBuilding = ref(false),
   autoDetect = ref(true);
 let detectionTimer: ReturnType<typeof setInterval> | undefined;
 let ws: WebSocket | undefined,
@@ -480,6 +490,16 @@ async function clickMeasure(e: MouseEvent) {
   });
 }
 const cloudSource = ref<Frame | null>(null);
+const savedCloudImage = ref("");
+/** Reopen saved points for display comparisons without processing or writing any geometry. */
+async function loadLatestCloud() {
+  await task(async () => {
+    const metadata = await api("/clouds/latest");
+    cloud.value = await loadCloudDisplay(metadata);
+    cloudSource.value = null;
+    savedCloudImage.value = `/api/files/frames/${metadata.frame_id}/left.png`;
+  });
+}
 /** Resume camera preview before capturing a replacement point cloud. */
 async function resumeCloudPreview() {
   await task(async () => {
@@ -488,6 +508,7 @@ async function resumeCloudPreview() {
     await api("/camera/resume", "POST");
     await api("/camera/live", "POST");
     freezeLock.value = false;
+    savedCloudImage.value = "";
     status.value = await api("/status");
   });
 }
@@ -526,10 +547,11 @@ async function makeCloud() {
     if (!frame.value?.metric)
       throw new Error("请先完成当前分辨率的相机标定，才能生成三维点云。");
     const source = frame.value;
-    const result = await api(`/frames/${source.id}/cloud`, "POST");
-    cloud.value = result;
+    const result = await api(`/frames/${source.id}/cloud?include_preview=false`, "POST");
+    cloud.value = await loadCloudDisplay(result);
     // Keep the preview image tied to the exact frame that produced the displayed cloud.
     cloudSource.value = source;
+    savedCloudImage.value = "";
     status.value = await api("/status");
     await refresh();
   });
@@ -537,11 +559,17 @@ async function makeCloud() {
 /** Apply the selected filters to the stored cloud and refresh its preview. */
 async function filterCloud() {
   await task(async () => {
-    cloud.value = await api(
-      `/clouds/${cloud.value!.id}/filter`,
+    cloud.value = await loadCloudDisplay(await api(
+      `/clouds/${cloud.value!.id}/filter?include_preview=false`,
       "POST",
       cloudFilter,
-    );
+    ));
+  });
+}
+/** Restore saved geometry, then load its complete display buffer without recapturing an image. */
+async function restoreCloud() {
+  await task(async () => {
+    cloud.value = await loadCloudDisplay(await api(`/clouds/${cloud.value!.id}/restore?include_preview=false`, "POST"));
   });
 }
 /** Create a reconstruction task with the selected metric depth limits. */
@@ -739,6 +767,7 @@ async function restoreScan(id: string) {
       scanCloud.value = await api(
         "/scans/" + id + "/cloud?view_id=" + s.views[0].id,
       );
+    if (s.fused && s.texture_model?.preview) scanModel.value = s.texture_model.preview;
   });
 }
 // Search filters only the displayed list; it does not modify stored project files.
@@ -1445,7 +1474,7 @@ function changePage(i: number) {
 
     <section v-if="page === 4" class="workspace-page cloud-workspace">
       <div class="cloud-layout">
-        <CloudViewer :cloud="cloud" :size="cloudSize" :mode="cloudMode" :show-all-button="false" />
+        <CloudViewer :cloud="cloud" :size="cloudSize" :mode="cloudMode" :show-all-button="false" :display-limit="cloudRenderLimit" />
         <section class="panel parameter-panel">
           <div class="parameter-scroll">
             <div class="cloud-capture-panel">
@@ -1464,6 +1493,7 @@ function changePage(i: number) {
                       ? "拍摄最新画面并生成点云"
                       : "用当前离线图像生成点云"
                   }}</el-button>
+                  <el-button @click="loadLatestCloud">载入最近保存的点云</el-button>
                 </div>
                 <p class="muted">
                   {{
@@ -1480,10 +1510,11 @@ function changePage(i: number) {
                   图像编号
                   {{ cloudSource.id.slice(0, 8) }}
                 </p>
+                <p v-else-if="savedCloudImage && cloud" class="muted">左侧点云来源：已保存点云 · {{ cloud.id?.slice(0, 8) }}</p>
               </div>
               <ImagePanel
-                :title="freezeLock ? '当前定格画面' : '当前实时预览'"
-                :src="frame?.images.left"
+                :title="savedCloudImage ? '已保存点云对应图像' : freezeLock ? '当前定格画面' : '当前实时预览'"
+                :src="savedCloudImage || frame?.images.left"
               />
             </div>
 
@@ -1520,6 +1551,12 @@ function changePage(i: number) {
                 · 处理前 {{ cloud.before.toLocaleString() }} 点</span
               >
             </p>
+            <label>显示模式<el-select v-model="cloudDisplayMode">
+              <el-option label="完整点云（默认）" value="full" />
+              <el-option label="低密度预览（最多 12 万点）" value="preview" />
+            </el-select></label>
+            <label>显示密度：{{ cloudDensity }}%<el-slider v-model="cloudDensity" :min="10" :max="100" :step="5" /></label>
+            <p class="muted" v-if="cloud">当前显示 {{ cloudRenderLimit.toLocaleString() }} / {{ cloud.count.toLocaleString() }} 点。密度和点大小调整即时生效，无需重新拍摄。</p>
             <label
               >着色<el-select v-model="cloudMode"
                 ><el-option label="原图颜色" value="rgb" /><el-option
@@ -1528,9 +1565,9 @@ function changePage(i: number) {
             ><label
               >显示点大小（相对）<el-slider
                 v-model="cloudSize"
-                :min="1"
+                :min="0.5"
                 :max="6"
-                :step="0.5" /></label
+                :step="0.1" /></label
             ><label
               >采样间距（米）<NumericInput
                 help="0.005 米等于 5 毫米。间距越大，点越少、细节越少；0 表示不降采样。"
@@ -1559,14 +1596,7 @@ function changePage(i: number) {
               >应用筛选与精简</el-button
             ><el-button
               :disabled="!cloud?.id"
-              @click="
-                task(async () => {
-                  cloud = await api(
-                    '/clouds/' + cloud!.id + '/restore',
-                    'POST',
-                  );
-                })
-              "
+              @click="restoreCloud"
               >撤销处理，恢复原始点云</el-button
             ><a
               v-if="cloud?.id"
@@ -1575,7 +1605,7 @@ function changePage(i: number) {
               >导出彩色 PLY</a
             >
             <p class="muted">
-              网页最多显示 12 万点；处理与导出使用完整点云。坐标：X 向右、Y
+              显示密度与点大小只改变预览，不补点、不修改深度或导出数据。坐标：X 向右、Y
               向下、Z 向前，单位米。
             </p>
           </div>
@@ -1686,6 +1716,8 @@ function changePage(i: number) {
           <div class="toolbar" v-if="scan.fused">
             <el-button @click="task(async () => { scanCloud = await api('/scans/' + scan.id + '/cloud'); scanModel = ''; })">查看融合点云</el-button>
             <a class="download" :href="'/api/files/scans/' + scan.id + '/fused.ply'">导出融合点云</a>
+            <el-button v-if="scan.texture_model" @click="scanModel = scan.texture_model.preview">查看纹理模型</el-button>
+            <a class="download" v-if="scan.texture_model" :href="scan.texture_model.download">导出纹理模型 ZIP</a>
             <a class="download" v-if="files.some(f => f.path === 'scans/' + scan.id + '/mesh.ply')" :href="'/api/files/scans/' + scan.id + '/mesh.ply'">导出网格 PLY</a>
           </div>
             </section>
@@ -1696,15 +1728,22 @@ function changePage(i: number) {
             <h2>已拍照片 · {{ scan.candidates?.length || 0 }} 张</h2>
             <div class="toolbar scan-process-actions">
             <el-button type="success" :disabled="busy || scan.batch?.state === 'running' || !scan.candidates?.length" @click="fuse">统一处理并融合</el-button>
-            <el-button :disabled="busy || scan.batch?.state === 'running' || !scan.fused" @click="task(async () => {
+            <el-button :loading="meshBuilding" :disabled="busy || scan.batch?.state === 'running' || !scan.fused" @click="task(async () => {
+              meshBuilding = true;
+              try {
               const result = await api('/scans/' + scan.id + '/mesh', 'POST');
-              scanModel = result.download;
+              scanModel = result.preview;
+              scan.texture_model = result;
               await refresh();
-            })">尝试生成表面模型</el-button>
+              ElMessage.success('纹理模型已生成，可旋转查看或导出 ZIP。');
+              } finally { meshBuilding = false; }
+            })">生成照片纹理模型</el-button>
 
             </div>
           </div>
           <p class="muted">先拍摄 8～15 张相互重叠的视角，再统一处理。默认使用整幅画面；只重建物体时，可点“查看 / 选框”。未采用的照片会显示原因，原图保留。</p>
+          <p v-if="scan.texture_model" class="muted">照片纹理来自已采用视角的原始图像。连续网格是表面估计，缺失区域和几何误差仍可能存在；融合点云保留。</p>
+          <p v-if="meshBuilding" class="muted">正在生成网格与照片纹理，请稍候，不必重复点击。</p>
           <section v-if="scan.batch" class="scan-diagnostic" aria-live="polite">
             <el-alert :closable="false" :type="scan.batch.state === 'failed' ? 'error' : scan.fused ? 'success' : 'info'"
               :title="scan.batch.message" />

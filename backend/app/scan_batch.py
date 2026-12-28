@@ -663,4 +663,5 @@ class BatchReconstructor:
             rejected=len(task["candidates"]) - count,
         )
         task.pop("last_attempt", None)
+        task.pop("texture_model", None)
         return task

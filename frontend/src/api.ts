@@ -78,6 +78,7 @@ export interface Frame {
 }
 // Preview points are sampled for transport; count describes the complete stored cloud.
 export interface Cloud {
+  packed?: Float32Array;
   frame_id?: string;
   source_camera?: {
     width: number;
@@ -102,4 +103,17 @@ export interface Cloud {
   colors: number[][];
   before?: number;
   original_count?: number;
+}
+
+/** Load display-only XYZ/RGB without a large JSON coordinate array or a fixed point-count cap. */
+export async function loadCloudDisplay(metadata: Cloud): Promise<Cloud> {
+  if (!metadata.id) throw new Error("缺少点云编号，无法加载显示数据。");
+  const response = await fetch(`/api/clouds/${metadata.id}/display`);
+  if (!response.ok) throw new Error("无法加载点云显示数据，请重试。");
+  const count = Number(response.headers.get("X-Point-Count"));
+  const total = Number(response.headers.get("X-Total-Points"));
+  const packed = new Float32Array(await response.arrayBuffer());
+  if (!Number.isSafeInteger(count) || !Number.isSafeInteger(total) || packed.length !== count * 6)
+    throw new Error("点云显示数据格式不正确，请刷新页面后重试。");
+  return { ...metadata, count: total, displayed: count, packed, points: [], colors: [] };
 }

@@ -16,14 +16,14 @@ from fastapi import (
     WebSocket,
     Body,
 )
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from typing import Literal
 from .engine import Engine, jpeg
 from .storage import ROOT, path, uid, write_json, save_image, read_image
-from . import calibration, cloud, reconstruction
+from . import calibration, cloud, cloud_display, reconstruction, scan_mesh
 from .stereo import MatchSettings
 from .measurement import measure
 from .tracking import ScanTracker
@@ -540,7 +540,7 @@ def measurement(fid: str, b: Measurement):
 
 
 @app.post("/api/frames/{fid}/cloud")
-def make_cloud(fid: str):
+def make_cloud(fid: str, include_preview: bool = True):
     """Generate and store a colored point cloud from a processed depth frame.
 
     Save original and current PLY copies plus source camera metadata.
@@ -561,7 +561,7 @@ def make_cloud(fid: str):
         **cloud.source_context(f["calibration"], f.get("quality", {})),
     )
     write_json(folder / "meta.json", meta)
-    return dict(**meta, **cloud.preview(p))
+    return dict(**meta, **(cloud_display.preview(p) if include_preview else cloud_display.metadata(p)))
 
 
 def load_cloud(cid, original=False):
@@ -592,14 +592,35 @@ def cloud_metadata(cid):
     return meta
 
 
+@app.get("/api/clouds/latest")
+def latest_cloud():
+    """Open the most recently generated saved cloud without recapturing or recomputing depth."""
+    files = list(path("clouds").glob("*/meta.json"))
+    if not files:
+        raise ValueError("暂无保存的点云，请先生成一次点云。")
+    latest = max(files, key=lambda file: file.stat().st_mtime)
+    return get_cloud(latest.parent.name, include_preview=False)
+
+
 @app.get("/api/clouds/{cid}")
-def get_cloud(cid: str):
+def get_cloud(cid: str, include_preview: bool = True):
     """Return a browser preview with source camera and quality metadata.
 
     Combine the current cloud preview with stored provenance and identifiers.
     The browser receives display samples rather than the entire PLY payload.
     """
-    return dict(**cloud_metadata(cid), **cloud.preview(load_cloud(cid)))
+    p = load_cloud(cid)
+    return dict(**cloud_metadata(cid), **(cloud_display.preview(p) if include_preview else cloud_display.metadata(p)))
+
+
+@app.get("/api/clouds/{cid}/display")
+def cloud_display_data(cid: str, limit: int = 0):
+    """Serve existing points in a stable random display order; never write or filter geometry."""
+    data, displayed, total = cloud_display.packed(load_cloud(cid), limit)
+    return Response(data, media_type="application/octet-stream", headers={
+        "X-Point-Count": str(displayed), "X-Total-Points": str(total),
+        "X-Point-Layout": "xyz-rgb-float32-le", "Cache-Control": "no-store",
+    })
 
 
 class CloudFilter(BaseModel):
@@ -612,7 +633,7 @@ class CloudFilter(BaseModel):
 
 
 @app.post("/api/clouds/{cid}/filter")
-def filter_cloud(cid: str, b: CloudFilter):
+def filter_cloud(cid: str, b: CloudFilter, include_preview: bool = True):
     """Apply explicit user-selected cloud filters and save the processed result.
 
     Read the current cloud and apply only the options in the filter body.
@@ -622,11 +643,11 @@ def filter_cloud(cid: str, b: CloudFilter):
     before = len(p.points)
     p = cloud.filter_cloud(p, **b.model_dump())
     cloud.o3d().io.write_point_cloud(str(path("clouds/" + cid + "/current.ply")), p)
-    return dict(**cloud_metadata(cid), before=before, **cloud.preview(p))
+    return dict(**cloud_metadata(cid), before=before, **(cloud_display.preview(p) if include_preview else cloud_display.metadata(p)))
 
 
 @app.post("/api/clouds/{cid}/restore")
-def restore_cloud(cid: str):
+def restore_cloud(cid: str, include_preview: bool = True):
     """Restore the original cloud before user-selected filtering.
 
     Replace current.ply with the original saved geometry and return its preview.
@@ -634,7 +655,7 @@ def restore_cloud(cid: str):
     """
     p = load_cloud(cid, True)
     cloud.o3d().io.write_point_cloud(str(path("clouds/" + cid + "/current.ply")), p)
-    return dict(**cloud_metadata(cid), **cloud.preview(p))
+    return dict(**cloud_metadata(cid), **(cloud_display.preview(p) if include_preview else cloud_display.metadata(p)))
 
 
 @app.get("/api/clouds/{cid}/export")
@@ -727,6 +748,7 @@ def invalidate_scan_models(sid, d):
     Delete stale fusion and mesh files so old results cannot appear current.
     """
     d["fused"] = False
+    d.pop("texture_model", None)
     d["reports"] = [
         dict(view=i + 1, **v["registration"])
         for i, v in enumerate(d["views"])
@@ -757,6 +779,7 @@ def validate_scan_region(region):
 
 def pending_collection(d, message):
     """Mark prior selection results stale after candidate inputs change, keeping original files."""
+    d.pop("texture_model", None)
     for item in d["candidates"]:
         if item.get("status") in ("accepted", "rejected", "processing"):
             item.update(status="pending", reason="候选集已更新，等待重新统一处理。")
@@ -1283,31 +1306,32 @@ def fuse(sid: str, b: dict = Body(...)):
     lib.io.write_point_cloud(str(path("scans/" + sid + "/fused.ply")), p)
     path("scans/" + sid + "/mesh.ply").unlink(missing_ok=True)
     d.update(reports=reports, fused=True)
+    d.pop("texture_model", None)
     write_json(path("scans/" + sid + "/scan.json"), d)
     return dict(scan=d, cloud=cloud.preview(p))
 
 
 @app.post("/api/scans/{sid}/mesh")
 def make_mesh(sid: str):
-    """Reconstruct and save a surface model from the fused task cloud.
-
-    Require a fused task cloud before estimating a surface model.
-    Write the optional triangle mesh separately from point-cloud observations.
-    """
-    if batch_scans.busy(sid):
-        raise ValueError("正在统一处理，请完成后再修改此扫描任务。")
-    d = scan(sid)
-    if not d["fused"]:
-        raise ValueError("Fuse and inspect the point cloud before meshing")
-    lib = cloud.o3d()
-    p = lib.io.read_point_cloud(str(path("scans/" + sid + "/fused.ply")))
-    m = reconstruction.mesh(p)
-    lib.io.write_triangle_mesh(str(path("scans/" + sid + "/mesh.ply")), m)
-    return dict(
-        vertices=len(m.vertices),
-        triangles=len(m.triangles),
-        download="/api/files/scans/" + sid + "/mesh.ply",
-    )
+    """Create a separately versioned photo-textured mesh, preserving fused observations."""
+    if not batch_scans.lock.acquire(blocking=False):
+        raise ValueError("正在处理扫描任务，请完成后再生成纹理模型。")
+    try:
+        d = scan(sid)
+        if not d["fused"]:
+            raise ValueError("请先统一处理并检查融合点云，再生成纹理模型。")
+        batch_scans.active = sid
+        batch_scans.latest = d
+        relative = "scans/" + sid + "/models/" + uid()
+        info = scan_mesh.build(d, path(relative))
+        result = dict(info, preview="/api/files/" + relative + "/model.obj",
+                      download="/api/files/" + relative + "/model.zip")
+        d["texture_model"] = result
+        batch_scans.write(d)
+        return result
+    finally:
+        batch_scans.active = None
+        batch_scans.lock.release()
 
 
 @app.get("/api/files")

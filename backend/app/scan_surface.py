@@ -1,5 +1,6 @@
 """Validate full-image geometry and fuse only independently corroborated scan surfaces."""
 
+import cv2
 import numpy as np
 
 from .calibration import rectified_camera_matrix
@@ -271,6 +272,88 @@ def refine_poses(poses, adjacency, frames, root):
     return refined, details
 
 
+def project_surface_colors(points, fallback, poses, frames, excluded=()):
+    """Choose visible source-image colors without averaging misaligned view textures.
+
+    Geometry and point count remain unchanged. Unsupported observations retain
+    their existing fused colors; held-out views can be excluded during validation.
+    """
+    lib = cloud.o3d()
+    geometry = lib.geometry.PointCloud()
+    geometry.points = lib.utility.Vector3dVector(points)
+    geometry.estimate_normals(
+        lib.geometry.KDTreeSearchParamHybrid(radius=0.012, max_nn=30)
+    )
+    normals = np.asarray(geometry.normals)
+    colors = fallback.copy()
+    owners = np.full(len(points), -1, dtype=int)
+    candidates, scores, nodes = [], [], []
+    for node, pose in poses.items():
+        if node in excluded:
+            continue
+        frame = frames(node)
+        inverse = np.linalg.inv(pose)
+        _, matched, _ = compare(
+            points, inverse, frame, frame.get("object_region", [0, 0, 1, 1])
+        )
+        if not len(matched):
+            continue
+        local = points[matched] @ inverse[:3, :3].T + inverse[:3, 3]
+        k = rectified_camera_matrix(frame["calibration"])
+        x = local[:, 0] * k[0, 0] / local[:, 2] + k[0, 2]
+        y = local[:, 1] * k[1, 1] / local[:, 2] + k[1, 2]
+        h, w = frame["left"].shape[:2]
+        inside = (x >= 1) & (x < w - 1) & (y >= 1) & (y < h - 1)
+        matched, local, x, y = matched[inside], local[inside], x[inside], y[inside]
+        raw, _ = observed(frame)
+        error = np.abs(
+            local[:, 2] - raw[np.rint(y).astype(int), np.rint(x).astype(int), 2]
+        )
+        # Tight visibility is needed for color edges; uncertain colors never remove geometry.
+        facing = np.abs(np.sum((normals[matched] @ pose[:3, :3]) * local, axis=1))
+        facing /= np.maximum(np.linalg.norm(local, axis=1), 1e-6)
+        gray = cv2.cvtColor(frame["left"], cv2.COLOR_BGR2GRAY)
+        variance = max(float(cv2.Laplacian(gray, cv2.CV_32F).var()), 0)
+        # Bound sharpness so a detailed background cannot dominate visibility and angle.
+        sharpness = 0.5 + 0.5 * variance / (variance + 25)
+        score = facing**4 * sharpness * np.exp(-0.5 * (error / 0.003) ** 2)
+        score /= np.maximum(local[:, 2] ** 2, 0.01)
+        chosen = (error <= 0.006) & (facing >= 0.2) & (score > 0)
+        indices = matched[chosen]
+        if not len(indices):
+            continue
+        # Sample the original rectified image rather than colors already averaged into local voxels.
+        sampled = cv2.remap(
+            frame["left"],
+            x[chosen].astype(np.float32).reshape(-1, 1),
+            y[chosen].astype(np.float32).reshape(-1, 1),
+            cv2.INTER_LINEAR,
+        ).reshape(-1, 3)
+        rgb = sampled[:, ::-1] / 255.0
+        # Correct a bounded exposure/color offset without blurring edges or amplifying contrast.
+        offset = np.clip(np.median(fallback[indices] - rgb, axis=0), -0.1, 0.1)
+        candidate = np.full((len(points), 3), np.nan, np.float32)
+        candidate[indices] = np.clip(rgb + offset, 0, 1)
+        weight = np.zeros(len(points), np.float32)
+        weight[indices] = score[chosen]
+        candidates.append(candidate)
+        scores.append(weight)
+        nodes.append(node)
+    if candidates:
+        candidates, scores = np.stack(candidates), np.stack(scores)
+        # Require multiple independently visible views before replacing the existing appearance.
+        visible = np.count_nonzero(scores > 0, axis=0) >= 2
+        selected_colors = candidates[:, visible]
+        median = np.nanmedian(selected_colors, axis=0)
+        # A sharp but inconsistent view must not replace the shared appearance of a surface.
+        difference = np.nansum((selected_colors - median) ** 2, axis=2)
+        consensus = np.exp(-difference / (2 * 0.08**2))
+        choice = np.argmax(scores[:, visible] * consensus, axis=0)
+        colors[visible] = selected_colors[choice, np.arange(len(choice))]
+        owners[visible] = np.asarray(nodes)[choice]
+    return colors, owners
+
+
 def fuse_supported(inputs, poses, frames, voxel=0.002):
     """Fuse corroborated surfaces with depth-weighted voxel averages, preserving local clouds."""
     all_points, all_colors, all_weights = [], [], []
@@ -324,6 +407,9 @@ def fuse_supported(inputs, poses, frames, voxel=0.002):
             for axis in range(3)
         ]
     )
+    rgb, owners = project_surface_colors(xyz, rgb, poses, frames)
+    for node in statistics:
+        statistics[node]["texture_samples"] = int(np.count_nonzero(owners == node))
     lib = cloud.o3d()
     result = lib.geometry.PointCloud()
     result.points = lib.utility.Vector3dVector(xyz)

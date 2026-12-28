@@ -3,6 +3,8 @@ import { onMounted, onBeforeUnmount, ref, watch } from "vue";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { PLYLoader } from "three/examples/jsm/loaders/PLYLoader.js";
+import { OBJLoader } from "three/examples/jsm/loaders/OBJLoader.js";
+import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import type { Cloud } from "../api";
 // Inputs contain backend geometry; camera controls change only its presentation.
 const props = defineProps<{
@@ -12,6 +14,7 @@ const props = defineProps<{
   modelUrl?: string;
   focusSubject?: boolean;
   showAllButton?: boolean;
+  displayLimit?: number;
 }>();
 const host = ref<HTMLDivElement>();
 // Keep WebGL resources outside Vue reactivity and dispose them when replacing the display.
@@ -27,6 +30,15 @@ const issue = ref("");
 const modelInfo = ref("");
 const sourceViewActive = ref(false);
 const centeredAtSource = ref(false);
+const renderedCount = ref(0);
+const renderFps = ref(0);
+/** Release model textures as well as geometry when switching back to a point cloud. */
+function disposeObject(object: THREE.Points | THREE.Mesh) {
+  object.geometry.dispose();
+  const material = object.material as THREE.Material & { map?: THREE.Texture };
+  material.map?.dispose();
+  material.dispose();
+}
 /** Flush pending orbit motion before restoring a precise viewing camera. */
 function clearDamping() {
   const enabled = controls.enableDamping;
@@ -42,12 +54,26 @@ function pointSize() {
     host.value.clientWidth / input.width,
     host.value.clientHeight / input.height,
   );
+  if (props.displayLimit !== undefined) {
+    // Point spacing grows with the square root of density, not with the discarded point count.
+    const density = Math.min(2, Math.sqrt(props.cloud!.displayed / Math.max(renderedCount.value, 1)));
+    return THREE.MathUtils.clamp(props.size * scale * density, 0.5, 12);
+  }
   // Account for real point density on screen; larger sprites do not create or export new geometry.
   const footprint = Math.min(
     6,
     Math.max(2, (scale * props.cloud.count) / props.cloud.displayed),
   );
   return (props.size * footprint) / 2;
+}
+/** Change only the GPU draw range; stable shuffled input makes every prefix an irregular sample. */
+function updateDrawRange() {
+  if (!(points instanceof THREE.Points)) return;
+  const total = points.geometry.getAttribute("position").count;
+  renderedCount.value = props.displayLimit === undefined
+    ? total : Math.min(total, Math.max(0, Math.round(props.displayLimit)));
+  points.geometry.setDrawRange(0, renderedCount.value);
+  updatePointSize();
 }
 /** Refresh point material size without changing cloud geometry. */
 function updatePointSize() {
@@ -82,10 +108,13 @@ function applySourceProjection() {
 /** Restore the capture origin and original calibrated camera projection. */
 function sourceView() {
   if (!props.cloud?.source_camera || !points || !camera) return;
-  const depths = props.cloud.points
-    .map((point) => point[2])
-    .filter((z) => z > 0)
-    .sort((a, b) => a - b);
+  const position = points.geometry.getAttribute("position");
+  const depths: number[] = [];
+  for (let i = 0; i < position.count; i++) {
+    const z = position.getZ(i);
+    if (z > 0) depths.push(z);
+  }
+  depths.sort((a, b) => a - b);
   clearDamping();
   centeredAtSource.value = false;
   camera.position.set(0, 0, 0);
@@ -274,10 +303,10 @@ function draw(fit = true) {
   loadVersion++;
   issue.value = "";
   modelInfo.value = "";
+  renderedCount.value = 0;
   if (points) {
     scene.remove(points);
-    points.geometry.dispose();
-    (points.material as THREE.Material).dispose();
+    disposeObject(points);
     points = undefined;
   }
   if (props.modelUrl) {
@@ -285,33 +314,38 @@ function draw(fit = true) {
     return;
   }
   const c = props.cloud;
-  if (!c?.points.length) return;
+  if (!c || !(c.packed ? c.displayed : c.points.length)) return;
   // Upload XYZ directly; viewing transforms are never baked into the supplied geometry.
-  const pos = new Float32Array(c.points.flat());
-  const colors = new Float32Array(c.points.length * 3);
+  const count = c.packed ? c.displayed : c.points.length;
+  const position = c.packed
+    ? new THREE.InterleavedBufferAttribute(new THREE.InterleavedBuffer(c.packed, 6), 3, 0)
+    : new THREE.BufferAttribute(new Float32Array(c.points.flat()), 3);
+  const colors = new Float32Array(count * 3);
   let min = Infinity,
     max = -Infinity;
-  for (const p of c.points) {
-    min = Math.min(min, p[2]);
-    max = Math.max(max, p[2]);
+  for (let i = 0; i < count; i++) {
+    const z = position.getZ(i);
+    min = Math.min(min, z);
+    max = Math.max(max, z);
   }
   // RGB reproduces image colors; the alternate palette visualizes relative forward depth.
-  c.points.forEach((p, i) => {
+  const temporary = new THREE.Color();
+  for (let i = 0; i < count; i++) {
+    const r = c.packed ? c.packed[i * 6 + 3] : c.colors[i][0];
+    const green = c.packed ? c.packed[i * 6 + 4] : c.colors[i][1];
+    const b = c.packed ? c.packed[i * 6 + 5] : c.colors[i][2];
     const color =
       props.mode === "rgb"
-        ? new THREE.Color().setRGB(
-            ...(c.colors[i] as [number, number, number]),
-            THREE.SRGBColorSpace,
-          )
-        : new THREE.Color().setHSL(
-            0.66 * (1 - (p[2] - min) / (max - min || 1)),
+        ? temporary.setRGB(r, green, b, THREE.SRGBColorSpace)
+        : temporary.setHSL(
+            0.66 * (1 - (position.getZ(i) - min) / (max - min || 1)),
             0.85,
             0.55,
           );
     colors.set([color.r, color.g, color.b], i * 3);
-  });
+  }
   const g = new THREE.BufferGeometry();
-  g.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+  g.setAttribute("position", position);
   g.setAttribute("color", new THREE.BufferAttribute(colors, 3));
   points = new THREE.Points(
     g,
@@ -322,6 +356,7 @@ function draw(fit = true) {
     }),
   );
   scene.add(points);
+  updateDrawRange();
   if (fit) {
     if (c.source_camera && !props.focusSubject) sourceView();
     else reset();
@@ -330,6 +365,10 @@ function draw(fit = true) {
 /** Load a PLY model and ignore stale responses after the selection changes. */
 async function loadModel(url: string, version: number) {
   try {
+    if (url.split("?")[0].endsWith(".obj")) {
+      await loadTexturedModel(url, version);
+      return;
+    }
     const r = await fetch(url);
     if (!r.ok) throw new Error("无法读取 PLY 文件");
     const data = await r.arrayBuffer();
@@ -367,6 +406,30 @@ async function loadModel(url: string, version: number) {
     issue.value = (e as Error).message;
   }
 }
+/** Display an OBJ with its photo atlas; the existing PLY and single-frame paths remain separate. */
+async function loadTexturedModel(url: string, version: number) {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error("无法读取纹理模型");
+  const object = new OBJLoader().parse(await response.text());
+  const geometries: THREE.BufferGeometry[] = [];
+  object.traverse(child => {
+    if (child instanceof THREE.Mesh) geometries.push(child.geometry);
+  });
+  if (!geometries.length) throw new Error("模型没有可显示的三角面");
+  const geometry = geometries.length === 1 ? geometries[0] : mergeGeometries(geometries);
+  if (!geometry) throw new Error("无法组合模型表面");
+  const textureUrl = url.replace(/\.obj(?=\?|$)/, "_0.png");
+  let texture: THREE.Texture;
+  try { texture = await new THREE.TextureLoader().loadAsync(textureUrl); }
+  catch { geometry.dispose(); throw new Error("无法读取照片纹理，请重新生成模型"); }
+  if (version !== loadVersion) { geometry.dispose(); texture.dispose(); return; }
+  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+  points = new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({ map: texture, side: THREE.DoubleSide }));
+  modelInfo.value = `照片纹理网格 · ${(geometry.getAttribute("position").count / 3).toLocaleString()} 个三角形`;
+  scene.add(points);
+  reset();
+}
 // Geometry changes redraw the object; color changes retain the current viewing position.
 watch(
   () => props.cloud,
@@ -381,6 +444,7 @@ watch(
   () => draw(false),
 );
 watch(() => props.size, updatePointSize);
+watch(() => props.displayLimit, updateDrawRange);
 // Initialize once, then adapt projection and sprite size to canvas resizing.
 onMounted(() => {
   try {
@@ -411,10 +475,20 @@ onMounted(() => {
     });
     observer.observe(host.value!);
     // Animate orbit damping even when no new camera frame or geometry has arrived.
+    let measuredFrames = 0, measuredSince = performance.now();
     const loop = () => {
       raf = requestAnimationFrame(loop);
       controls.update();
       renderer.render(scene, camera);
+      if (props.displayLimit !== undefined) {
+        measuredFrames++;
+        const now = performance.now();
+        if (now - measuredSince >= 1000) {
+          renderFps.value = Math.round(measuredFrames * 1000 / (now - measuredSince));
+          measuredFrames = 0;
+          measuredSince = now;
+        }
+      }
     };
     loop();
     draw();
@@ -429,8 +503,7 @@ onBeforeUnmount(() => {
   observer?.disconnect();
   controls?.dispose();
   if (points) {
-    points.geometry.dispose();
-    (points.material as THREE.Material).dispose();
+    disposeObject(points);
   }
   renderer?.dispose();
 });
@@ -438,12 +511,12 @@ onBeforeUnmount(() => {
 <template>
   <div class="cloud-wrap">
     <div ref="host" class="cloud-canvas"></div>
-    <div class="cloud-caption">
+    <div class="cloud-caption" :class="{ 'cloud-caption--density': displayLimit !== undefined }">
       {{
         modelUrl
           ? modelInfo || "正在读取 PLY…"
           : cloud
-            ? `${cloud.count.toLocaleString()} 个点 · 预览显示 ${cloud.displayed.toLocaleString()} 点`
+            ? `${cloud.count.toLocaleString()} 个点 · 当前显示 ${renderedCount.toLocaleString()} 点${displayLimit !== undefined ? ' · ' + renderFps + ' FPS' : ''}`
             : "尚未生成点云"
       }}<br />{{
         sourceViewActive
@@ -462,3 +535,11 @@ onBeforeUnmount(() => {
     <div v-if="issue" class="viewer-error">{{ issue }}</div>
   </div>
 </template>
+<style scoped>
+.cloud-caption--density {
+  background: rgba(17, 29, 44, 0.78);
+  padding: 8px 12px;
+  border-radius: 8px;
+  max-width: calc(100% - 40px);
+}
+</style>
