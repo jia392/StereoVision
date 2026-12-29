@@ -25,7 +25,6 @@ from .engine import Engine, jpeg
 from .storage import ROOT, path, uid, write_json, save_image, read_image
 from . import calibration, cloud, cloud_display, reconstruction
 from .stereo import MatchSettings
-from .measurement import measure
 from .tracking import ScanTracker
 from .scan_batch import BatchReconstructor, collection, candidate_images, preview_image
 
@@ -517,26 +516,6 @@ def solve(body: dict = Body(...)):
     )
     c["sample_ids"] = sample_ids
     return import_calibration(c)
-
-
-# Browser coordinates are image pixels; metric distances are calculated only on the server.
-class Measurement(BaseModel):
-    points: list[tuple[int, int]] = Field(default_factory=list, max_length=2)
-    region: tuple[int, int, int, int] | None = None
-    warning_m: float | None = Field(None, gt=0)
-
-
-@app.post("/api/frames/{fid}/measure")
-def measurement(fid: str, b: Measurement):
-    """Measure points or a region in the requested calibrated frame.
-
-    b contains pixel points, an optional rectangle, and a distance warning.
-    Return frame_id with measurements so the result remains tied to one frame.
-    """
-    return {
-        "frame_id": fid,
-        **measure(engine.get(fid), b.points, b.region, b.warning_m),
-    }
 
 
 @app.post("/api/frames/{fid}/cloud")

@@ -15,6 +15,7 @@ const props = withDefaults(defineProps<{
   showSourceButton?: boolean;
   showCenterButton?: boolean;
   displayLimit?: number;
+  captionBelow?: boolean;
 }>(), { showCenterButton: true, showSourceButton: true });
 const host = ref<HTMLDivElement>();
 // Keep WebGL resources outside Vue reactivity and dispose them when replacing the display.
@@ -480,9 +481,13 @@ onBeforeUnmount(() => {
 });
 </script>
 <template>
-  <div class="cloud-wrap">
+  <div class="cloud-wrap" :class="{ 'cloud-wrap--caption-below': captionBelow }">
     <div ref="host" class="cloud-canvas"></div>
-    <div class="cloud-caption" :class="{ 'cloud-caption--density': displayLimit !== undefined }">
+    <div v-if="captionBelow" class="cloud-caption-below">
+      <span>{{ cloud ? cloud.count.toLocaleString() + ' 个点 · 当前显示 ' + renderedCount.toLocaleString() + ' 点' : '尚未生成点云' }} · 单位 m</span>
+      <el-tooltip content="左键拖动旋转 · 右键拖动平移 · 滚轮缩放；观察操作不改变几何或导出数据。"><span class="viewer-help">操作帮助 ⓘ</span></el-tooltip>
+    </div>
+    <div v-else class="cloud-caption" :class="{ 'cloud-caption--density': displayLimit !== undefined }">
       {{
         modelUrl
           ? modelInfo || "正在读取 PLY…"
@@ -507,6 +512,11 @@ onBeforeUnmount(() => {
   </div>
 </template>
 <style scoped>
+/* Reserve caption space outside the canvas only when explicitly requested by the scan page. */
+.cloud-wrap--caption-below .cloud-canvas { bottom: 48px; }
+.cloud-caption-below { position: absolute; left: 0; right: 0; bottom: 0; height: 48px; padding: 10px 12px; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 12px; background: white; color: #60738b; font-size: 12px; border-top: 1px solid #e1e7ef; line-height: 1.4; }
+.viewer-help { cursor: help; color: #526f94; }
+
 .cloud-caption--density {
   background: rgba(17, 29, 44, 0.78);
   padding: 8px 12px;
