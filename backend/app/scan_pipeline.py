@@ -31,6 +31,34 @@ def progress(message, done, total):
             time.sleep(min(0.025 * 2**attempt, 0.5))
 
 
+def observed_mesh(volume, point_cloud):
+    """Add only small measured TSDF faces next to the existing reliable surface.
+    """
+    import open3d as o3d
+
+    mesh = volume.extract_triangle_mesh(weight_threshold=MINIMUM_WEIGHT).to_legacy()
+    original = len(mesh.triangles)
+    candidate = volume.extract_triangle_mesh(weight_threshold=MINIMUM_WEIGHT-1).to_legacy()
+    vertices, triangles = np.asarray(candidate.vertices), np.asarray(candidate.triangles)
+    if len(triangles):
+        samples = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(vertices))
+        distance = np.asarray(samples.compute_point_cloud_distance(point_cloud))
+        centres = vertices[triangles].mean(axis=1)
+        centre_cloud = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(centres))
+        centre_distance = np.asarray(centre_cloud.compute_point_cloud_distance(point_cloud))
+        edges = vertices[triangles] - vertices[np.roll(triangles, 1, axis=1)]
+        supported = (distance[triangles] <= 1.5*VOXEL_M).all(axis=1)
+        supported &= (centre_distance <= VOXEL_M) & (np.linalg.norm(edges, axis=2).max(axis=1) <= 2*VOXEL_M)
+        candidate.triangles = o3d.utility.Vector3iVector(triangles[supported])
+        candidate.remove_unreferenced_vertices()
+        mesh += candidate
+    mesh.remove_duplicated_vertices().remove_degenerate_triangles().remove_duplicated_triangles().remove_unreferenced_vertices()
+    mesh.compute_vertex_normals()
+    return mesh, dict(base_triangles=original, added_triangles=len(mesh.triangles)-original,
+                      candidate_weight=MINIMUM_WEIGHT-1, vertex_support_radius_m=1.5*VOXEL_M,
+                      centre_support_radius_m=VOXEL_M)
+
+
 def run():
     """Read all original pairs, without importing any earlier poses or point clouds."""
     start = time.perf_counter()
@@ -88,7 +116,7 @@ def run():
     audit_surfaces(frames, metric_evidence, intrinsic, baseline)
     for number, frame in enumerate(frames):
         progress(f"全局位姿下的多视角深度验证 {number + 1}/{len(frames)}", number, len(frames))
-        references = [(other["depth"][0], other["poses"][0], other["region"]) for other in frames if other is not frame]
+        references = [list(zip(other["depth"], other["poses"])) for other in frames if other is not frame]
         frame["confirmed"] = []
         counts = []
         for depth, pose in zip(frame["depth"], frame["poses"]):
@@ -128,9 +156,7 @@ def run():
             progress(f"CPU TSDF 表面融合 {index * 2 + side + 1}/{len(frames) * 2}", index * 2 + side + 1, len(frames) * 2)
     progress("提取有观测支持的点云与 Marching Cubes 网格", 0, 1)
     point_cloud = volume.extract_point_cloud(weight_threshold=MINIMUM_WEIGHT).to_legacy()
-    mesh = volume.extract_triangle_mesh(weight_threshold=MINIMUM_WEIGHT).to_legacy()
-    mesh.remove_degenerate_triangles().remove_duplicated_triangles().remove_unreferenced_vertices()
-    mesh.compute_vertex_normals()
+    mesh, mesh_support = observed_mesh(volume, point_cloud)
     if not len(point_cloud.points) or not len(mesh.triangles):
         raise ValueError("可靠观测不足以提取 TSDF 表面；没有生成虚构网格。")
     o3d.io.write_point_cloud("cloud.ply", point_cloud)
@@ -149,6 +175,7 @@ def run():
         algorithm="COLMAP calibrated rig SfM + global BA + stereo + TSDF / Marching Cubes",
         sfm=sfm, candidates=reports, point_count=len(point_cloud.points),
         mesh_vertices=len(mesh.vertices), mesh_triangles=len(mesh.triangles),
+        mesh_support=mesh_support,
         voxel_m=VOXEL_M, truncation_m=VOXEL_M * TRUNCATION_VOXELS, minimum_weight=MINIMUM_WEIGHT,
         metric_extent_m=point_cloud.get_axis_aligned_bounding_box().get_extent().tolist(),
         triangle_components=len(sizes), boundary_edges=len(boundary),

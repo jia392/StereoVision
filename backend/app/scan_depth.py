@@ -5,23 +5,31 @@ import numpy as np
 
 
 def disparity_range(observations, region, intrinsic, baseline, near, far, width):
-    """Use object SfM tracks to bound stereo search, retaining the task's metric limits."""
+    """Bound scan stereo by verified object tracks, without changing live settings."""
     x0, y0, x1, y1 = region
     rows = np.asarray(observations, dtype=float)
     if len(rows):
         h = intrinsic["height"]
         selected = rows[(rows[:, 0] >= x0 * width) & (rows[:, 0] <= x1 * width)
                         & (rows[:, 1] >= y0 * h) & (rows[:, 1] <= y1 * h), 2]
-        selected = selected[(selected >= near) & (selected <= far)]
+        physical_near = intrinsic["params"][0]*baseline/(width-32)
+        selected = selected[(selected > physical_near) & (selected <= far)]
     else:
         selected = np.empty(0)
-    if len(selected) >= 8:
-        low, high = np.quantile(selected, [0.02, 0.98])
-        near = max(near, float(low * 0.65))
-        far = min(far, float(high * 1.4))
     focal = intrinsic["params"][0]
-    minimum = max(0, int(np.floor((focal * baseline / far - 8) / 16)) * 16)
-    maximum = min(width - 32, int(np.ceil((focal * baseline / near + 8) / 16)) * 16)
+    if len(selected) >= 8:
+        low, high = np.quantile(focal*baseline/selected, [.01, .99])
+        # An eight-pixel guard covers depth uncertainty without the old 35%
+        # near-distance expansion that needlessly removed the left image border.
+        minimum = max(0, int(np.floor((low-8)/16))*16)
+        maximum = min(width-32, int(np.ceil((high+8)/16))*16)
+        # Only a validated object reconstruction can extend the near limit;
+        # feature preparation (no SfM tracks) retains the original task limits.
+        near = min(near, max(focal*baseline/(width-32), float(focal*baseline/(high+8))))
+        far = min(far, float(focal*baseline/max(low-8, 1e-6)))
+    else:
+        minimum = max(0, int(np.floor((focal * baseline / far - 8) / 16)) * 16)
+        maximum = min(width - 32, int(np.ceil((focal * baseline / near + 8) / 16)) * 16)
     count = max(16, int(np.ceil((maximum - minimum) / 16)) * 16)
     count = min(count, (width - minimum - 16) // 16 * 16)
     if count < 16:
@@ -60,8 +68,8 @@ def compute(left, right, region, intrinsic, baseline, near, far, observations):
     scale = intrinsic["params"][0] * baseline
     zl = scale / np.maximum(dl, 1e-6)
     zr = scale / np.maximum(-dr, 1e-6)
-    valid_l &= (zl >= near) & (zl <= far)
-    valid_r &= (zr >= near) & (zr <= far)
+    valid_l &= (zl >= lo) & (zl <= far)
+    valid_r &= (zr >= lo) & (zr <= far)
     x0, y0, x1, y1 = region
     object_l = (xx >= x0 * w) & (xx < x1 * w) & (yy >= y0 * h) & (yy < y1 * h)
     # Right pixels must project inside the saved left-image selection, not a guessed shifted box.
@@ -70,6 +78,7 @@ def compute(left, right, region, intrinsic, baseline, near, far, observations):
               np.where(valid_r & object_r, zr, 0).astype(np.float32)]
     return depths, dict(
         min_disparity=minimum, num_disparities=count, search_near_m=lo, search_far_m=hi,
+        effective_min_depth_m=lo,
         raw_lr_left=int(valid_l.sum()), raw_lr_right=int(valid_r.sum()),
         object_left=int(np.count_nonzero(depths[0])), object_right=int(np.count_nonzero(depths[1])),
     )
@@ -85,29 +94,59 @@ def world_points(depth, intrinsic, pose):
 
 
 def corroborate(depth, pose, references, intrinsic, baseline):
-    """Require measured depth support inside another exposure's saved object region."""
+    """Keep measured depths supported by either eye of another exposure.
+
+    Neighbour evidence must contain at least two consistent samples and pass
+    reverse projection. Source depths are retained unchanged, never filled.
+    """
     yy, xx, points = world_points(depth, intrinsic, pose)
-    support = np.zeros(len(points), dtype=np.uint8)
+    keep = np.zeros(len(points), dtype=bool)
     fx, fy, cx, cy = intrinsic["params"]
     h, w = depth.shape
-    for target_depth, target_pose, region in references:
-        projected = points @ target_pose[:3, :3].T + target_pose[:3, 3]
-        z = projected[:, 2]
-        u = np.rint(projected[:, 0] * fx / np.maximum(z, 1e-6) + cx).astype(int)
-        v = np.rint(projected[:, 1] * fy / np.maximum(z, 1e-6) + cy).astype(int)
-        inside = (z > 0) & (u >= 0) & (u < w) & (v >= 0) & (v < h)
-        indices = np.flatnonzero(inside)
-        x0, y0, x1, y1 = region
-        # Check the supporting observation's region, rather than imposing a global
-        # visual hull: manual rectangles need not contain hidden surfaces in every view.
-        selected = (u[indices] >= x0 * w - 4) & (u[indices] < x1 * w + 4)
-        selected &= (v[indices] >= y0 * h - 4) & (v[indices] < y1 * h + 4)
-        measured = target_depth[v[indices], u[indices]]
-        # One disparity pixel bounds stereo uncertainty; a second exposure must agree.
-        tolerance = np.maximum(0.002, 1.0 * z[indices] ** 2 / (fx * baseline))
-        agreed = selected & (measured > 0) & (np.abs(z[indices] - measured) <= tolerance)
-        support[indices[agreed]] += 1
+    source_z = depth[yy, xx]
+    source_tolerance = np.maximum(.002, source_z**2/(fx*baseline))
+    offsets = [(0, 0)] + [(dx, dy) for dy in (-1, 0, 1) for dx in (-1, 0, 1) if dx or dy]
+    # Each reference group is one different exposure; the source stereo partner
+    # is deliberately excluded by the caller and cannot self-confirm a point.
+    for exposure in references:
+        for eye, (target_depth, target_pose) in enumerate(exposure):
+            active = np.flatnonzero(~keep)
+            if not len(active):
+                break
+            projected = points[active] @ target_pose[:3, :3].T + target_pose[:3, 3]
+            z = projected[:, 2]
+            uf = projected[:, 0]*fx/np.maximum(z, 1e-6)+cx
+            vf = projected[:, 1]*fy/np.maximum(z, 1e-6)+cy
+            u, v = np.rint(uf).astype(int), np.rint(vf).astype(int)
+            tolerance = np.maximum(.002, z*z/(fx*baseline))
+            reverse = pose @ np.linalg.inv(target_pose)
+            votes = np.zeros(len(active), np.uint8)
+            for dx, dy in offsets:
+                x, y = u+dx, v+dy
+                valid = (z>0)&(x>=0)&(x<w)&(y>=0)&(y<h)
+                valid &= (x-uf)**2+(y-vf)**2 <= 1.25**2
+                indices = np.flatnonzero(valid & ~keep[active])
+                measured = target_depth[y[indices], x[indices]]
+                good = (measured>0)&(np.abs(measured-z[indices])<=tolerance[indices])
+                indices, measured = indices[good], measured[good]
+                if eye == 0 and dx == 0 and dy == 0:
+                    # Preserve the existing left-centre acceptance exactly.
+                    # Additional reverse checks apply only to newly admitted evidence.
+                    keep[active[indices]] = True
+                    continue
+                camera = np.column_stack([(x[indices]-cx)*measured/fx, (y[indices]-cy)*measured/fy, measured])
+                back = camera @ reverse[:3,:3].T + reverse[:3,3]
+                ids = active[indices]
+                error = ((back[:,0]*fx/back[:,2]+cx-xx[ids])**2
+                         +(back[:,1]*fy/back[:,2]+cy-yy[ids])**2)
+                good = (back[:,2]>0)&(error<=1.25**2)&(np.abs(back[:,2]-source_z[ids])<=source_tolerance[ids])
+                if dx == 0 and dy == 0:
+                    keep[ids[good]] = True
+                else:
+                    votes[indices[good]] += 1
+            keep[active[votes>=2]] = True
+        if keep.all():
+            break
     output = np.zeros_like(depth)
-    keep = support >= 1
     output[yy[keep], xx[keep]] = depth[yy[keep], xx[keep]]
     return output, int(keep.sum())
