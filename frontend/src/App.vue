@@ -60,7 +60,7 @@ const scanStateLabel = computed(() => {
   return scanStats.value.total ? "待统一处理" : "待采集";
 });
 const scanFusionCount = computed(() => scan.value?.fused
-  ? (!scanViewId.value && scanCloud.value ? scanCloud.value.count : scan.value.batch?.confirmed_surface_points)
+  ? scan.value.result?.point_count ?? (!scanViewId.value && scanCloud.value ? scanCloud.value.count : scan.value.batch?.confirmed_surface_points)
   : null);
 const scanPreview = ref<Frame | null>(null);
 const scanPreviewActive = ref(false);
@@ -70,35 +70,6 @@ let previewTimer: ReturnType<typeof setInterval> | undefined;
 let previewVersion = 0;
 let previewRequest = false;
 let previewReceivedAt = 0;
-const scanIssueText: Record<string, string> = {
-  scan_range_unavailable:
-    "物体距离太近，当前分辨率无法覆盖所需视差。请后退，或增大任务的最近距离。",
-  scan_range_low:
-    "这张定格图的视差范围不足，请重新点击“定格画面”，程序会按任务距离重新计算。",
-  scan_reference_range:
-    "上一张已保存视角的视差范围不足，不能作为配准基准。请删除旧视角并重新定格拍摄，或创建新任务。",
-  scan_reference_conflict: "多个参考视角给出的位置不一致，本次未保存。请增加重叠或回到已有视角附近重拍。",
-  scan_reference_low:
-    "当前帧可用于定位的可靠特征不足 15 个，尚不能作为扫描基准。请检查深度、改善纹理或调整拍摄距离。",
-  scan_features_low:
-    "图像本身可辨认的特征太少，请增加照明、避免模糊，并让物体或静止背景有清晰图案。",
-  scan_matches_low:
-    "两张图中能相互确认的特征不足 15 对，请增加重叠、避免模糊或重复图案。",
-  scan_depth_low:
-    "图像能匹配，但上一张的可靠深度不足 15 对，无法确定相机移动的实际尺度。请检查视差范围和深度质量。",
-  scan_pnp_failed:
-    "二维匹配与三维深度不能形成一致的相机位姿。请查看下方内点数与投影误差，检查模糊、深度及场景变化。",
-  scan_geometry_low:
-    "可靠点集中在过小区域，不能稳定判断运动。请让更多有纹理的静止区域进入画面。",
-  scan_scene_low: "用于精细配准的可靠场景点不足 100 个，请先改善深度质量。",
-  scan_icp_failed:
-    "图像位姿已算出，但点云精细对齐未通过重叠、误差或修正量检查；本次没有加入任务。",
-  scan_target_failed: "目标提取失败，请检查选框和距离范围。",
-  scan_duplicate:
-    "这组画面已经保存。请继续预览后重新定格，不要重复保存同一张。",
-  scan_reference_missing: "上一张视角的原始帧文件缺失，请恢复文件或新建任务。",
-  scan_input_failed: "扫描数据无法读取，请查看后端错误和保存的诊断记录。",
-};
 /** Translate known service errors into actionable Chinese messages. */
 function friendlyError(message: string): string {
   // Translate known acquisition errors while retaining unknown diagnostic messages.
@@ -200,6 +171,7 @@ const cloudRenderLimit = computed(() => {
   const cap = cloudDisplayMode.value === "preview" ? Math.min(120000, available) : available;
   return Math.round(cap * cloudDensity.value / 100);
 });
+const scanModelMode = ref("points");
 const scanCloud = ref<Cloud | null>(null),
   // Scan sprite size changes only the viewer; stored and exported points stay unchanged.
   scanPointSize = ref(2),
@@ -249,7 +221,7 @@ async function task(fn: () => Promise<void>) {
     ElMessage.error({
       message:
         e instanceof ApiError && e.detail
-          ? scanIssueText[e.detail.code] || e.detail.message
+          ? e.detail.message
           : friendlyError((e as Error).message),
       duration: 8000,
       showClose: true,
@@ -318,6 +290,12 @@ onMounted(async () => {
       if (latest.source === mode.value) frame.value = latest;
     }
   });
+  // A scan-only link opens an existing result without changing other startup workflows.
+  const requestedScan = new URLSearchParams(location.search).get("scan");
+  if (requestedScan && scans.value.some(item => item.id === requestedScan)) {
+    changePage(5);
+    await restoreScan(requestedScan);
+  }
 });
 // Release timers and the socket so leaving the page does not keep background callbacks alive.
 onBeforeUnmount(() => {
@@ -659,11 +637,9 @@ function endPreviewPoll() {
   scanPreviewActive.value = false;
   scanPreview.value = null;
 }
-/** Release obsolete tracker resources while keeping ordinary capture available. */
+/** Stop scan-local preview polling while preserving the shared camera connection. */
 async function stopScanPreview() {
-  const id = scan.value?.id;
   endPreviewPoll();
-  if (id) await api(`/scans/${id}/tracking/stop`, "POST");
 }
 /** Read a plain image preview; no pose or depth quality gate is used while collecting. */
 async function pollScanPreview(id: string, version: number) {
@@ -725,6 +701,7 @@ async function loadScanCloud(viewId = "") {
     if (scan.value?.id !== id) return;
     scanCloud.value = result;
     scanViewId.value = viewId;
+    scanModelMode.value = "points";
   } catch (error) {
     scanResultError.value = friendlyError((error as Error).message);
     throw error;
@@ -736,6 +713,16 @@ async function showScanCloud(viewId = "") {
     await stopScanPreview();
     scanCaptureOpen.value = false;
     await loadScanCloud(viewId);
+  });
+}
+/** Display the observed TSDF mesh without substituting a single-view cloud for fused statistics. */
+async function showScanMesh() {
+  await task(async () => {
+    await stopScanPreview();
+    scanCaptureOpen.value = false;
+    if (scanViewId.value || !scanCloud.value) await loadScanCloud();
+    scanViewId.value = "";
+    scanModelMode.value = "mesh";
   });
 }
 /** Discard only unsaved editor state; saved candidate images are retained. */
@@ -1325,16 +1312,17 @@ function changePage(i: number) {
               </div>
             </section>
             <section v-else-if="scanCloud" class="panel scan-result-panel">
-              <div class="scan-section-heading"><h2>{{ scanViewId ? '单视角点云' : '融合点云' }}</h2>
+              <div class="scan-section-heading"><h2>{{ scanViewId ? '单视角点云' : scanModelMode === 'mesh' ? 'TSDF 网格模型' : '融合点云' }}</h2>
                 <el-button v-if="scanViewId && scan.fused" link type="primary" :disabled="busy" @click="showScanCloud()">返回融合点云</el-button>
               </div>
-              <div class="scan-result-stage"><CloudViewer :cloud="scanCloud" :focus-subject="true" :size="scanPointSize" :caption-below="true" mode="rgb" /></div>
+              <div class="scan-result-stage"><CloudViewer :cloud="scanModelMode === 'mesh' ? null : scanCloud" :model-url="scanModelMode === 'mesh' && scan.result?.mesh ? '/api/files/' + scan.result.mesh : undefined" :focus-subject="true" :size="scanPointSize" :caption-below="true" mode="rgb" /></div>
             </section>
             <ScanPhotos v-else v-model:open="scanPhotosOpen" :items="scan.candidates || []" :disabled="busy || scan.batch?.state === 'running'" :thumbnail="candidateThumb" @select="editScanCandidate" @cloud="showScanCloud" @remove="removeScanCandidate" />
           </div>
           <aside class="panel scan-summary">
             <h2>任务与结果</h2>
             <dl class="scan-stats"><dt>处理状态</dt><dd>{{ scanStateLabel }}</dd><dt>已采集图像</dt><dd>{{ scanStats.total }} 张</dd><dt>已采用视角</dt><dd>{{ scanStats.accepted }} 张</dd><dt>未采用视角</dt><dd>{{ scanStats.rejected }} 张</dd><dt>融合点云</dt><dd>{{ scanFusionCount == null ? '尚未生成' : scanFusionCount.toLocaleString() + ' 点' }}</dd></dl>
+            <details v-if="scan.result" class="scan-help"><summary>算法与运行信息</summary><p>{{ scan.result.algorithm }}</p><p>定位 {{ scan.result.registered_pairs }} 组 · 重投影误差 {{ scan.result.reprojection_error_px?.toFixed(3) }} px</p><p>耗时 {{ scan.result.elapsed_s?.toFixed(1) }} s · 峰值内存 {{ scan.result.peak_rss_mb ?? '—' }} MB</p></details>
             <div v-if="scan.batch" class="scan-progress" aria-live="polite">
               <el-alert :closable="false" :type="scan.batch.state === 'failed' ? 'error' : scan.fused ? 'success' : 'info'" :title="scan.batch.message || scanStateLabel" />
               <el-progress v-if="scan.batch.state === 'running'" :percentage="Math.min(100, Math.round(100 * (scan.batch.done || 0) / Math.max(scan.batch.total || 1, 1)))" />
@@ -1344,15 +1332,17 @@ function changePage(i: number) {
               <el-button type="primary" :disabled="busy || scan.batch?.state === 'running' || !scan.candidates?.length" @click="fuse">{{ scan.fused ? '重新处理并融合' : '统一处理并融合' }}</el-button>
               <el-button v-if="!scanCaptureOpen" :disabled="busy || scan.batch?.state === 'running'" @click="resumeScan">{{ scanStats.total ? '继续采集' : '开始采集' }}</el-button>
               <el-button v-if="scan.fused" :disabled="busy" @click="showScanCloud()">查看融合点云</el-button>
-              <a v-if="scan.fused" class="download" :href="'/api/files/scans/' + scan.id + '/fused.ply'">导出融合点云</a>
+              <el-button v-if="scan.fused && scan.result?.mesh" :disabled="busy" @click="showScanMesh">查看网格模型</el-button>
+              <a v-if="scan.fused" class="download" :href="'/api/files/' + (scan.result?.point_cloud || 'scans/' + scan.id + '/fused.ply')">导出融合点云</a>
+              <a v-if="scan.fused && scan.result?.mesh" class="download" :href="'/api/files/' + scan.result.mesh">导出网格模型</a>
             </div>
-            <label v-if="scanCloud && !scanCaptureOpen" class="scan-point-size">点大小 · {{ scanPointSize.toFixed(1) }}<el-tooltip content="只影响显示，不改变实际点数、几何数据和导出结果。"><span class="scan-inline-help">ⓘ</span></el-tooltip><el-slider v-model="scanPointSize" :min="0.5" :max="6" :step="0.1" /></label>
+            <label v-if="scanCloud && !scanCaptureOpen && scanModelMode === 'points'" class="scan-point-size">点大小 · {{ scanPointSize.toFixed(1) }}<el-tooltip content="只影响显示，不改变实际点数、几何数据和导出结果。"><span class="scan-inline-help">ⓘ</span></el-tooltip><el-slider v-model="scanPointSize" :min="0.5" :max="6" :step="0.1" /></label>
           </aside>
         </div>
         <ScanPhotos v-if="scanCloud || scanCaptureOpen" v-model:open="scanPhotosOpen" :items="scan.candidates || []" :disabled="busy || scan.batch?.state === 'running'" :thumbnail="candidateThumb" @select="editScanCandidate" @cloud="showScanCloud" @remove="removeScanCandidate" />
       </template>
       <div v-else class="panel scan-no-task">选择历史任务查看照片和结果，或创建新任务开始采集。</div>
-      <details class="panel scan-help"><summary>扫描帮助</summary><p>保持物体与背景不动，移动整台双目摄像头；相邻画面尽量保留三分之二重叠，停稳后拍摄。</p><p>先采集相互重叠的图像，再统一处理。查看历史照片、修改选框和重新处理无需连接摄像头。未采用原因显示在图像列表中，原图保留。</p><p>物体选框保存后需重新处理才会更新结果。采用视角仍须通过既有配准与几何检查，不相连的视角不会强行拼接。</p></details>
+      <details class="panel scan-help"><summary>扫描帮助</summary><p>保持物体与背景不动，移动整台双目摄像头；相邻画面尽量保留三分之二重叠，停稳后拍摄。</p><p>先采集相互重叠的图像，再统一处理。查看历史照片、修改选框和重新处理无需连接摄像头。未采用原因显示在图像列表中，原图保留。</p><p>物体选框保存后需重新处理才会更新结果。全部原始左右图像由 COLMAP 固定基线定位并全局优化，再以独立双目深度进行 TSDF 融合；网格只来自有观测支持的体素，不贴照片纹理或强行连接独立视角组。</p></details>
     </section>
 
     <template v-if="page === 6"

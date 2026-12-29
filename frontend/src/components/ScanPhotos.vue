@@ -26,7 +26,8 @@ const labels: Record<string, string> = {
           <div class="candidate-details">
             <p v-if="row.reason">{{ row.reason }}</p>
             <dl v-if="row.quality">
-              <dt>独立深度定位点</dt><dd>{{ row.quality.reliable_features ?? '—' }}</dd>
+              <dt>{{ row.quality.sfm_observations != null ? 'SfM 三维观测数' : '独立深度定位点' }}</dt><dd>{{ row.quality.sfm_observations ?? row.quality.reliable_features ?? '—' }}</dd>
+              <template v-if="row.quality.reprojection_median_px != null"><dt>重投影误差中位值</dt><dd>{{ row.quality.reprojection_median_px.toFixed(3) }} px</dd></template>
               <dt>跨视角确认点</dt><dd>{{ row.quality.confirmed_points ?? '—' }}</dd>
               <dt>输入几何点</dt><dd>{{ row.quality.input_points ?? row.quality.object_points ?? '—' }}</dd>
               <dt>可靠深度比例</dt><dd>{{ row.quality.reliable_depth_ratio == null ? '—' : (row.quality.reliable_depth_ratio * 100).toFixed(1) + '%' }}</dd>

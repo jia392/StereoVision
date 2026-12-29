@@ -484,7 +484,7 @@ onBeforeUnmount(() => {
   <div class="cloud-wrap" :class="{ 'cloud-wrap--caption-below': captionBelow }">
     <div ref="host" class="cloud-canvas"></div>
     <div v-if="captionBelow" class="cloud-caption-below">
-      <span>{{ cloud ? cloud.count.toLocaleString() + ' 个点 · 当前显示 ' + renderedCount.toLocaleString() + ' 点' : '尚未生成点云' }} · 单位 m</span>
+      <span>{{ modelUrl ? modelInfo || '正在读取网格…' : cloud ? cloud.count.toLocaleString() + ' 个点 · 当前显示 ' + renderedCount.toLocaleString() + ' 点' : '尚未生成点云' }} · 单位 m</span>
       <el-tooltip content="左键拖动旋转 · 右键拖动平移 · 滚轮缩放；观察操作不改变几何或导出数据。"><span class="viewer-help">操作帮助 ⓘ</span></el-tooltip>
     </div>
     <div v-else class="cloud-caption" :class="{ 'cloud-caption--density': displayLimit !== undefined }">

@@ -23,13 +23,11 @@ from pydantic import BaseModel, Field
 from typing import Literal
 from .engine import Engine, jpeg
 from .storage import ROOT, path, uid, write_json, save_image, read_image
-from . import calibration, cloud, cloud_display, reconstruction
+from . import calibration, cloud, cloud_display
 from .stereo import MatchSettings
-from .tracking import ScanTracker
 from .scan_batch import BatchReconstructor, collection, candidate_images, preview_image
 
 engine = Engine()
-scan_tracker = ScanTracker(engine.camera)
 batch_scans = BatchReconstructor()
 
 
@@ -42,10 +40,7 @@ async def lifespan(app):
     """
     yield
     batch_scans.cancel()
-    try:
-        scan_tracker.stop()
-    finally:
-        engine.close()
+    engine.close()
 
 
 app = FastAPI(title="Binocular Stereo Workbench", lifespan=lifespan)
@@ -55,16 +50,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-
-@app.exception_handler(reconstruction.RegistrationFailure)
-async def scan_registration_error(request, exc):
-    """Return structured registration failures for the scan diagnostics panel.
-
-    Preserve code, stage, and numeric metrics in the HTTP 400 detail object.
-    The frontend uses these fields to explain the failed capture step.
-    """
-    return JSONResponse(status_code=400, content={"detail": exc.detail})
 
 
 @app.exception_handler(ValueError)
@@ -710,35 +695,15 @@ def scan_cloud(sid: str, view_id: str | None = None):
     """
     d = scan(sid)
     if view_id:
-        if not any(v["id"] == view_id for v in d["views"]):
+        view = next((item for item in d["views"] if item["id"] == view_id), None)
+        if view is None:
             raise ValueError("View not found")
-        p = path("scans/" + sid + "/" + view_id + ".ply")
+        p = path(view.get("file", "scans/" + sid + "/" + view_id + ".ply"))
     else:
         if not d["fused"]:
             raise ValueError("No valid fused cloud; select a captured view")
-        p = path("scans/" + sid + "/fused.ply")
+        p = path(d.get("result", {}).get("point_cloud", "scans/" + sid + "/fused.ply"))
     return cloud.preview(cloud.o3d().io.read_point_cloud(str(p)))
-
-
-def invalidate_scan_models(sid, d):
-    """Remove derived fusion results after accepted views change.
-
-    Update derived state whenever the view list changes.
-    Delete stale fusion files so old results cannot appear current.
-    """
-    d["fused"] = False
-    d["reports"] = [
-        dict(view=i + 1, **v["registration"])
-        for i, v in enumerate(d["views"])
-        if v.get("registration")
-    ]
-    path("scans/" + sid + "/fused.ply").unlink(missing_ok=True)
-
-
-# View rectangles are normalized to [0,1] so browser display scaling does not change selection.
-class ViewCreate(BaseModel):
-    frame_id: str
-    region: tuple[float, float, float, float] = (0, 0, 1, 1)
 
 
 class CandidateSelection(BaseModel):
@@ -800,7 +765,6 @@ def start_collection_preview(sid: str):
         raise ValueError("正在统一处理，请稍后再采集。")
     if not engine.camera.status()["running"]:
         raise ValueError("请先在设备连接页连接双目摄像头。")
-    scan_tracker.stop()
     engine.camera.paused = False
     return {"ok": True}
 
@@ -907,7 +871,6 @@ def remove_scan_candidate(sid: str, cid: str):
 def process_scan_collection(sid: str):
     """Run batch selection and strict connected registration, returning only valid geometry."""
     require_moving_scan(scan(sid))
-    scan_tracker.stop()
     result = batch_scans.run(sid)
     preview = (
         scan_cloud(sid)
@@ -929,360 +892,6 @@ def require_moving_scan(d):
         raise ValueError(
             "This is a legacy rotation scan; create a new moving-camera task"
         )
-
-
-def load_scan_frame(frame_id):
-    """Restore the exact saved rectified image and metric support for pose estimation.
-
-    Read arrays with pickle disabled and restore the exact rectified images.
-    Saved calibration and settings constrain reproducible pose estimation.
-    """
-    folder = path("frames/" + frame_id)
-    if not all(
-        (folder / name).is_file() for name in ("metric.npz", "left.png", "meta.json")
-    ):
-        raise ValueError(
-            "Saved scan frame is missing; restore its files or create a new task"
-        )
-    with np.load(folder / "metric.npz", allow_pickle=False) as arrays:
-        frame = {
-            key: arrays[key].copy()
-            for key in ("xyz", "mask", "measurement_mask", "raw_disparity")
-            if key in arrays
-        }
-    frame["left"] = read_image((folder / "left.png").read_bytes())
-    if (folder / "right.png").is_file():
-        frame["right"] = read_image((folder / "right.png").read_bytes())
-    metadata = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
-    frame.update(
-        calibration=metadata["calibration"], settings=metadata.get("settings", {})
-    )
-    return frame
-
-
-@app.post("/api/scans/{sid}/prepare-frame")
-def prepare_scan_frame(sid: str, body: dict = Body(...)):
-    """Recompute the pinned source pair with a near-plane-compatible search range.
-
-    Use the pinned original pair and task near plane to recompute depth.
-    Save the prepared frame and reference quality without accepting a scan view.
-    """
-    if batch_scans.busy(sid):
-        raise ValueError("正在统一处理，请完成后再修改此扫描任务。")
-    d = scan(sid)
-    require_moving_scan(d)
-    original = engine.get(body["frame_id"])
-    if original.get("calibration") != d["calibration"]:
-        raise ValueError("Scan calibration changed; create a new task")
-    settings = reconstruction.scan_settings(
-        MatchSettings(**original["settings"]), d["calibration"], d["near"]
-    )
-    prepared = engine.run(
-        original["raw_left"],
-        original["raw_right"],
-        source=original["source"],
-        timestamps=original["timestamps"],
-        settings_override=settings,
-    )
-    prepared["quality"]["scan_reference"] = reconstruction.reference_quality(prepared)
-    # Preparation is also evidence: keep the exact pair even when its quality is insufficient.
-    engine.save_frame(prepared)
-    return engine.packet(prepared)
-
-
-def scan_references(d):
-    """Load a bounded mix of recent and earlier accepted views in the same task frame."""
-    views = d["views"]
-    chosen = (
-        views if len(views) <= 6 else [views[0], views[len(views) // 3], *views[-4:]]
-    )
-    references, seen = [], set()
-    for view in chosen:
-        if view["id"] in seen:
-            continue
-        seen.add(view["id"])
-        try:
-            frame = load_scan_frame(view["frame_id"])
-            required = reconstruction.scan_settings(
-                MatchSettings(**frame["settings"]), d["calibration"], d["near"]
-            )
-            if (
-                frame["calibration"] != d["calibration"]
-                or frame["settings"].get("num_disparities", 0)
-                < required.num_disparities
-            ):
-                continue
-            references.append(dict(id=view["id"], frame=frame, pose=view["pose"]))
-        except (ValueError, OSError, KeyError):
-            # An unavailable last view must not prevent trying another valid saved reference.
-            continue
-    return references
-
-
-@app.post("/api/scans/{sid}/tracking/start")
-def start_scan_tracking(sid: str):
-    """Start optical-flow tracking anchored to the last accepted metric scan view."""
-    if batch_scans.busy(sid):
-        raise ValueError("正在统一处理，请完成后再修改此扫描任务。")
-    d = scan(sid)
-    require_moving_scan(d)
-    if engine.calibration != d["calibration"]:
-        raise ValueError("扫描标定已变化，请恢复原标定或创建新任务。")
-    if not engine.camera.status()["running"]:
-        raise ValueError("请先连接摄像头，再开启跟踪预览。")
-    engine.camera.paused = False
-    settings = reconstruction.scan_settings(
-        engine.settings, d["calibration"], d["near"]
-    )
-    if d["views"]:
-        references = scan_references(d)
-        scan_tracker.start(
-            d, references=references, stereo_settings=settings.model_dump()
-        )
-    else:
-        # The first reference remains temporary until a view passes the normal save checks.
-        _, raw, _ = engine.camera.snapshot()
-        from .stereo import process
-
-        reference = process(*raw, d["calibration"], settings)
-        reference.update(calibration=d["calibration"], settings=settings.model_dump())
-        scan_tracker.start(d, reference, stereo_settings=settings.model_dump())
-    return {"ok": True}
-
-
-@app.get("/api/scans/{sid}/tracking")
-def scan_tracking_status(sid: str):
-    """Return Chinese readiness feedback and the actual tracked left preview."""
-    state, image = scan_tracker.status(sid)
-    return dict(**state, image=jpeg(image) if image is not None else None)
-
-
-@app.post("/api/scans/{sid}/tracking/stop")
-def stop_scan_tracking(sid: str):
-    """Release tracking resources when leaving the scan page without closing capture."""
-    state, _ = scan_tracker.status(sid)
-    if state.get("scan_id") == sid:
-        scan_tracker.stop()
-    return {"ok": True}
-
-
-@app.post("/api/scans/{sid}/tracking/freeze")
-def freeze_scan_tracking(sid: str):
-    """Compute unchanged scan depth for a pinned pair, with optional verified preview pose."""
-    if batch_scans.busy(sid):
-        raise ValueError("正在统一处理，请完成后再修改此扫描任务。")
-    d = scan(sid)
-    require_moving_scan(d)
-    if engine.calibration != d["calibration"]:
-        raise ValueError("扫描标定已变化，请恢复原标定或创建新任务。")
-    pinned = scan_tracker.freeze(sid)
-    engine.live = False
-    settings = reconstruction.scan_settings(
-        engine.settings, d["calibration"], d["near"]
-    )
-    prepared = engine.run(
-        *pinned["raw"],
-        source="camera",
-        timestamps=pinned["timestamps"],
-        settings_override=settings,
-    )
-    prepared["tracking"] = dict(
-        pose=pinned["pose"].tolist() if pinned["pose"] is not None else None,
-        metrics=pinned["metrics"],
-        reference_id=pinned["reference_id"],
-        reference_ids=pinned["reference_ids"],
-        scan_id=sid,
-        sequence=pinned["sequence"],
-    )
-    prepared["quality"]["scan_reference"] = reconstruction.reference_quality(prepared)
-    engine.save_frame(prepared)
-    return engine.packet(prepared)
-
-
-@app.post("/api/scans/{sid}/views")
-def add_view(sid: str, b: ViewCreate):
-    """Validate a captured view and record registration failures without accepting it.
-
-    Validate the selected rectangle and calibration before registration.
-    Save rejected attempts with their stage and metrics without appending a view.
-    """
-    if batch_scans.busy(sid):
-        raise ValueError("正在统一处理，请完成后再修改此扫描任务。")
-    d = scan(sid)
-    require_moving_scan(d)
-    x0, y0, x1, y1 = b.region
-    if not all(np.isfinite(b.region)) or not (0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1):
-        raise ValueError("Select a valid target rectangle inside the image")
-    f = engine.get(b.frame_id)
-    if f.get("xyz") is None or f.get("calibration") != d["calibration"]:
-        raise ValueError(
-            "Scan calibration changed; restore the original calibration or create a new task"
-        )
-    # Persist before registration; rejected frames are essential for reproducing failures.
-    engine.save_frame(f)
-    try:
-        return commit_scan_view(sid, d, b, f)
-    except ValueError as error:
-        if isinstance(error, reconstruction.RegistrationFailure):
-            failure = error
-        else:
-            message = str(error)
-            code, stage = (
-                ("scan_target_failed", "target")
-                if "Target region" in message
-                else ("scan_input_failed", "input")
-            )
-            if "exact image pair" in message:
-                code, stage = "scan_duplicate", "capture"
-            elif "Saved scan frame" in message:
-                code, stage = "scan_reference_missing", "reference"
-            failure = reconstruction.RegistrationFailure(code, stage, message, {})
-        attempt = dict(
-            id=uid(),
-            frame_id=f["id"],
-            reference_frame_id=d["views"][-1]["frame_id"] if d["views"] else None,
-            region=list(b.region),
-            **failure.detail,
-        )
-        attempt.update(attempt_id=attempt["id"], created_at=f.get("created_at"))
-        failure.detail.update(attempt_id=attempt["id"], frame_id=f["id"])
-        write_json(
-            path("scans/" + sid + "/attempts/" + attempt["id"] + ".json"), attempt
-        )
-        d["last_attempt"] = attempt
-        write_json(path("scans/" + sid + "/scan.json"), d)
-        raise failure
-
-
-def commit_scan_view(sid, d, b, f):
-    """Publish geometry only after the source budget and pose checks pass.
-
-    Validate disparity coverage, duplicate capture, and reference features.
-    Only after a valid pose is available are the local cloud and view entry saved.
-    """
-    tracking = f.get("tracking")
-    reference_id = d["views"][-1]["id"] if d["views"] else None
-    if tracking:
-        wrong_revision = (
-            tracking.get("reference_ids") != [v["id"] for v in d["views"]]
-            if "reference_ids" in tracking
-            else tracking.get("reference_id") != reference_id
-        )
-        if tracking["scan_id"] != sid or wrong_revision:
-            raise ValueError("跟踪基准已变化，请重新开启预览并定格。")
-    expected = reconstruction.scan_settings(
-        MatchSettings(**f.get("settings", {})), d["calibration"], d["near"]
-    )
-    if (
-        f.get("settings", {}).get("num_disparities", expected.num_disparities)
-        < expected.num_disparities
-    ):
-        raise reconstruction.RegistrationFailure(
-            "scan_range_low",
-            "stereo",
-            "Frozen frame disparity range does not cover the task near distance",
-            dict(
-                num_disparities=f["settings"]["num_disparities"],
-                required_disparities=expected.num_disparities,
-            ),
-        )
-    image_hash = hashlib.sha256(
-        f["raw_left"].tobytes() + f["raw_right"].tobytes()
-    ).hexdigest()
-    if any(v.get("image_hash") == image_hash for v in d["views"]):
-        raise ValueError(
-            "This exact image pair is already captured; resume preview and move the camera"
-        )
-    quality = reconstruction.reference_quality(f)
-    if quality["reliable_features"] < 15:
-        raise reconstruction.RegistrationFailure(
-            "scan_reference_low",
-            "reference",
-            "This frame has fewer than 15 reliable feature anchors",
-            quality,
-        )
-    p = reconstruction.object_cloud(f, b.region, d["near"], d["far"])
-    # The first accepted view defines the task frame; later poses map local coordinates into it.
-    pose, report = np.eye(4), None
-    if d["views"]:
-        pose, report = reconstruction.register_against_views(
-            f,
-            scan_references(d),
-            depth_range=(d["near"], d["far"]),
-            tracked_pose=tracking.get("pose") if tracking else None,
-            tracking_report=tracking.get("metrics") if tracking else None,
-        )
-    vid = uid()
-    cloud.o3d().io.write_point_cloud(str(path("scans/" + sid + "/" + vid + ".ply")), p)
-    d["views"].append(
-        dict(
-            id=vid,
-            frame_id=f["id"],
-            image_hash=image_hash,
-            count=len(p.points),
-            pose=pose.tolist(),
-            region=list(b.region),
-            registration=report,
-            reference_quality=quality,
-        )
-    )
-    d.pop("last_attempt", None)
-    invalidate_scan_models(sid, d)
-    write_json(path("scans/" + sid + "/scan.json"), d)
-    return dict(scan=d, cloud=cloud.preview(p))
-
-
-@app.delete("/api/scans/{sid}/views/{vid}")
-def delete_view(sid: str, vid: str):
-    """Remove a saved view and invalidate results derived from that view list.
-
-    Remove the view entry and its local PLY, then invalidate derived models.
-    Remaining views retain their stored poses in the existing task frame.
-    """
-    if batch_scans.busy(sid):
-        raise ValueError("正在统一处理，请完成后再修改此扫描任务。")
-    d = scan(sid)
-    d["views"] = [v for v in d["views"] if v["id"] != vid]
-    invalidate_scan_models(sid, d)
-    path("scans/" + sid + "/" + vid + ".ply").unlink(missing_ok=True)
-    write_json(path("scans/" + sid + "/scan.json"), d)
-    return d
-
-
-@app.post("/api/scans/{sid}/fuse")
-def fuse(sid: str, b: dict = Body(...)):
-    """Align accepted view clouds in the task coordinate system and save the fusion.
-
-    Load accepted local clouds together with their previously validated poses.
-    Store the merged cloud and mark any older mesh as stale.
-    """
-    if batch_scans.busy(sid):
-        raise ValueError("正在统一处理，请完成后再修改此扫描任务。")
-    d = scan(sid)
-    if len(d["views"]) < 2:
-        raise ValueError("Capture at least two views")
-    require_moving_scan(d)
-    voxel = float(b.get("voxel", 0.004))
-    if not np.isfinite(voxel) or not 0.0005 <= voxel <= 0.1:
-        raise ValueError("Invalid voxel size")
-    lib = cloud.o3d()
-    views = [
-        (
-            lib.io.read_point_cloud(str(path("scans/" + sid + "/" + v["id"] + ".ply"))),
-            v["pose"],
-        )
-        for v in d["views"]
-    ]
-    p = reconstruction.fuse_views(views, voxel)
-    reports = [
-        dict(view=i + 1, **v["registration"])
-        for i, v in enumerate(d["views"])
-        if v.get("registration")
-    ]
-    lib.io.write_point_cloud(str(path("scans/" + sid + "/fused.ply")), p)
-    d.update(reports=reports, fused=True)
-    write_json(path("scans/" + sid + "/scan.json"), d)
-    return dict(scan=d, cloud=cloud.preview(p))
 
 
 @app.get("/api/files")
