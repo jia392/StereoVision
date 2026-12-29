@@ -104,6 +104,7 @@ def reconstruct(intrinsic, baseline, specification, progress):
     from .scan_matching import audit
     progress("BA 后独立双目几何验收", 0, 1)
     checks = audit(rows, evidence, intrinsic, baseline)
-    stats["metric_verified_edges"] = len(checks)
-    stats["out_of_ba_observations"] = sum(row["out_of_ba"] for row in checks)
+    stats["metric_verified_edges"] = sum(row["passed"] for row in checks)
+    stats["metric_warning_edges"] = sum(not row["passed"] for row in checks)
+    stats["out_of_ba_observations"] = sum(row["out_of_ba"] for row in checks if row["passed"])
     return rows, stats, evidence

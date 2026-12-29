@@ -296,7 +296,7 @@ def write_geometry(db, a, b, matches, rotation, translation, intrinsic, reserved
 
 
 def audit(poses, edges, intrinsic, baseline):
-    """Reject incompatible global poses using measured, out-of-BA 3D observations."""
+    """Require a connected verified pose graph; report redundant edge conflicts."""
     reports, failures = [], []
     for edge in edges:
         names = [f"left/{edge[key]:04d}.png" for key in ("a", "b")]
@@ -330,11 +330,29 @@ def audit(poses, edges, intrinsic, baseline):
                                up=up.tolist(), up_change_deg=None if previous is None else
                                float(np.rad2deg(np.arccos(np.clip(up @ previous, -1, 1))))))
         previous = up
-    Path("global_geometry.json").write_text(json.dumps(dict(passed=not failures, edges=reports, trajectory=trajectory), indent=2), encoding="utf-8")
-    if failures:
-        raise ValueError("全局位姿与独立双目几何不一致，未执行融合：" + "；".join(failures[:5]))
+    # Failed redundant edges are warnings only when every registered exposure
+    # remains connected through edges that independently passed the same tests.
+    nodes = {int(Path(name).stem) for name in poses if name.startswith("left/")}
+    graph = {node: set() for node in nodes}
+    for row in reports:
+        if row["passed"]:
+            graph[row["a"]].add(row["b"])
+            graph[row["b"]].add(row["a"])
+    reached = set()
+    queue = [min(nodes)] if nodes else []
+    reached.update(queue)
+    for node in queue:
+        for other in graph[node]:
+            if other not in reached:
+                reached.add(other)
+                queue.append(other)
+    connected = bool(reports) and reached == nodes
+    Path("global_geometry.json").write_text(json.dumps(dict(passed=connected, edges=reports, trajectory=trajectory,
+        warnings=failures, verified_connected_frames=len(reached), registered_frames=len(nodes)), indent=2), encoding="utf-8")
     if not reports:
         raise ValueError("缺少可独立验收的双目视角连接，未执行融合。")
+    if not connected:
+        raise ValueError("通过几何验收的视角连接图不连通，未执行融合：" + "；".join(failures[:5]))
     return reports
 
 

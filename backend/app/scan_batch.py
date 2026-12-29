@@ -248,6 +248,9 @@ class BatchReconstructor:
             task["batch"].update(state="complete", done=len(inputs), total=len(inputs), accepted=accepted,
                                  rejected=len(inputs) - accepted, point_count=result["point_count"],
                                  message=f"重建完成：定位 {task['result']['registered_pairs']}/{len(inputs)} 组，融合 {accepted} 组；点云与网格已独立保存。")
+            warnings = result["sfm"].get("metric_warning_edges", 0)
+            if warnings:
+                task["batch"]["message"] += f"另有 {warnings} 条冗余连接未通过验收，已记录警告。"
             self.write(task)
             return task
         except Exception as error:
